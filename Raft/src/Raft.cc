@@ -164,7 +164,6 @@ void Raft::sendAppendEntriesLocked(int peer) {
     args.prevLogIndex = nextIndex - 1;
     args.prevLogTerm = termAtLocked(args.prevLogIndex);
     args.leaderCommit = commitIndex_;
-    args.requestId = nextAppendRequestId_++;
 
     // 可以一次性发送多条日志
     for (int index = nextIndex; index <= lastIndex; ++ index) {
@@ -177,9 +176,6 @@ void Raft::sendAppendEntriesLocked(int peer) {
 
     // 更新记录的对方节点的在途请求
     PendingAppend pending;
-    pending.prevLogIndex = args.prevLogIndex;
-    pending.entriesCount = static_cast<int>(args.entries.size());
-    pending.requestId = args.requestId;
     pending.sentAt = now_;
     pendingAppend_[peer] = pending;
 
@@ -264,7 +260,6 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
     AppendEntriesReply reply;
     reply.term = currentTerm_;
     reply.success = false;
-    reply.requestId = args.requestId;
 
     // 旧 term 请求，对方的任期号更小，拒绝，发送自己记录的任期号，对方退回跟随者状态
     if (args.term < currentTerm_) {
@@ -352,6 +347,11 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
 
     reply.term = currentTerm_;
     reply.success = true;
+
+    // 只报告本次请求实际确认到的位置；即使跟随者还有额外日志，
+    // 领导者也不会在未验证的情况下把它们算作已匹配。
+    reply.matchIndex = args.prevLogIndex + static_cast<int>(args.entries.size());
+
     if (transport_ != nullptr) {
         transport_->sendAppendEntriesReply(id_, from, reply);
     }
@@ -364,7 +364,7 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
 2. 找到这个 peer 的在途请求 pendingAppend_
 3. 从 pendingAppend_ 中删除它
 4. 如果成功：
-      更新 matchIndex_ / nextIndex_
+      用 reply.matchIndex 更新 matchIndex_ / nextIndex_
       尝试推进 commitIndex_
    如果失败：
       根据 conflictTerm/conflictIndex 回退 nextIndex_
@@ -391,19 +391,15 @@ void Raft::onAppendEntriesReply(int from, const AppendEntriesReply& reply) {
         return;
     }
 
-    const PendingAppend pending = pendingIt->second;
-
-    // 迟到/旧请求的回复不能用来更新最新进度
-    if (pending.requestId != reply.requestId) {
-        return;
-    }
-
     pendingAppend_.erase(pendingIt);  // 收到回复后将其从在途映射表中删除
 
     if (reply.success) {
-        // 同步请求被跟随者确认
-        const int newMatch = pending.prevLogIndex + pending.entriesCount;
-        matchIndex_[from] = std::max(matchIndex_[from], newMatch); // 防御性编程
+        // 同步请求被跟随者确认。
+        // 使用回复中的 matchIndex，而不是当前 nextIndex 反推：
+        // 迟到的成功回复携带的是旧进度，取 max 后不会过度推进。
+        const int reportedMatch =
+            std::max(0, std::min(reply.matchIndex, lastLogIndexLocked()));
+        matchIndex_[from] = std::max(matchIndex_[from], reportedMatch);
         nextIndex_[from] = matchIndex_[from] + 1;
         advanceCommitIndexLocked(); // 检查请求是否收到了多数派的确认，若是，推进 commitIndex
 
@@ -582,7 +578,6 @@ void Raft::becomeLeaderLocked() {
     nextIndex_.clear();
     matchIndex_.clear();
     pendingAppend_.clear();
-    nextAppendRequestId_ = 1;
 
     const int lastIndex = lastLogIndexLocked();
     for (int peer : peers_) {

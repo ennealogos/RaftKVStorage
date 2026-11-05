@@ -142,15 +142,12 @@ private:
     int leaderId_ = -1;
     int commitIndex_ = 0;
 
-    // 每个节点保留一个在途 AppendEntries，避免乱序回复
+    // 每个节点保留一个在途 AppendEntries，避免同时发送多个请求。
+    // 只需记录发送时间，用于判断是否超时重试。
     struct PendingAppend {
-        int prevLogIndex = 0;
-        int entriesCount = 0;
-        std::uint64_t requestId = 0;
         Clock::time_point sentAt{};
     };
     std::map<int, PendingAppend> pendingAppend_; // 每个节点对应的在途 AppendEntry
-    std::uint64_t nextAppendRequestId_ = 1;
     int lastApplied_ = 0;
     ApplyCallback applyCallback_;
 

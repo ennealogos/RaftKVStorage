@@ -41,10 +41,16 @@ int countOf(const std::vector<std::string>& commands,
 class CaptureTransport : public Transport {
 public:
     std::vector<AppendEntriesReply> replies;
+    std::vector<AppendEntriesArgs> appendRequests;
 
     void sendRequestVote(int, int, const RequestVoteArgs&) override {}
     void sendRequestVoteReply(int, int, const RequestVoteReply&) override {}
-    void sendAppendEntries(int, int, const AppendEntriesArgs&) override {}
+
+    void sendAppendEntries(int,
+                           int,
+                           const AppendEntriesArgs& args) override {
+        appendRequests.push_back(args);
+    }
 
     void sendAppendEntriesReply(int,
                                 int,
@@ -216,7 +222,6 @@ void testConflictTruncationAndApply() {
     args.prevLogIndex = 0;
     args.prevLogTerm = 0;
     args.leaderCommit = 1;
-    args.requestId = 42;
     args.entries.push_back(LogEntry{2, 1, "new"});
 
     raft.onAppendEntries(99, args);
@@ -224,7 +229,7 @@ void testConflictTruncationAndApply() {
     CHECK(transport.replies.size() == 1);
     if (!transport.replies.empty()) {
         CHECK(transport.replies[0].success);
-        CHECK(transport.replies[0].requestId == 42);
+        CHECK(transport.replies[0].matchIndex == 1);
     }
 
     CHECK(raft.role() == Role::Follower);
@@ -333,7 +338,6 @@ void testConflictTermReplyAndIdempotentAppend() {
     conflictArgs.leaderId = 99;
     conflictArgs.prevLogIndex = 3;
     conflictArgs.prevLogTerm = 1;
-    conflictArgs.requestId = 11;
 
     raft.onAppendEntries(99, conflictArgs);
 
@@ -342,7 +346,6 @@ void testConflictTermReplyAndIdempotentAppend() {
         CHECK(!transport.replies[0].success);
         CHECK(transport.replies[0].conflictTerm == 2);
         CHECK(transport.replies[0].conflictIndex == 3);
-        CHECK(transport.replies[0].requestId == 11);
     }
 
     // 失败回复不能修改本地日志。
@@ -355,7 +358,6 @@ void testConflictTermReplyAndIdempotentAppend() {
     appendArgs.prevLogIndex = 3;
     appendArgs.prevLogTerm = 2;
     appendArgs.leaderCommit = 4;
-    appendArgs.requestId = 12;
     appendArgs.entries.push_back(LogEntry{3, 4, "d"});
 
     raft.onAppendEntries(99, appendArgs);
@@ -363,7 +365,7 @@ void testConflictTermReplyAndIdempotentAppend() {
     CHECK(transport.replies.size() == 2);
     if (transport.replies.size() == 2) {
         CHECK(transport.replies[1].success);
-        CHECK(transport.replies[1].requestId == 12);
+        CHECK(transport.replies[1].matchIndex == 4);
     }
     CHECK(applied.size() == 4);
     CHECK(applied == std::vector<std::string>({"a", "b", "c", "d"}));
@@ -373,6 +375,7 @@ void testConflictTermReplyAndIdempotentAppend() {
     CHECK(transport.replies.size() == 3);
     if (transport.replies.size() == 3) {
         CHECK(transport.replies[2].success);
+        CHECK(transport.replies[2].matchIndex == 4);
     }
     CHECK(applied.size() == 4);
     CHECK(persister.state().logs.size() == 4);
@@ -467,6 +470,80 @@ void testMultipleCommandsOrdering() {
     }
 }
 
+void testStaleSuccessUsesReportedMatchIndex() {
+    CaptureTransport transport;
+
+    RaftConfig config;
+    config.seed = 7;
+
+    // 单 peer 集群，通过手工回复投票和 AppendEntries 精确控制时序。
+    Raft raft(0, {1}, &transport, nullptr, config);
+
+    std::vector<std::string> applied;
+    raft.setApplyCallback([&applied](const ApplyMsg& msg) {
+        if (msg.commandValid) {
+            applied.push_back(msg.command);
+        }
+    });
+
+    auto now = Raft::Clock::now() + std::chrono::seconds(1);
+    raft.tick(now);
+    CHECK(raft.role() == Role::Candidate);
+
+    RequestVoteReply vote;
+    vote.term = raft.currentTerm();
+    vote.voteGranted = true;
+    raft.onRequestVoteReply(1, vote);
+    CHECK(raft.isLeader());
+
+    // 先确认当选后的心跳，清空 pending。
+    CHECK(!transport.appendRequests.empty());
+    AppendEntriesReply heartbeatReply;
+    heartbeatReply.term = raft.currentTerm();
+    heartbeatReply.success = true;
+    heartbeatReply.matchIndex = 0;
+    raft.onAppendEntriesReply(1, heartbeatReply);
+
+    int index = 0;
+    int term = 0;
+    bool isLeader = false;
+    CHECK(raft.start("one", &index, &term, &isLeader));
+    CHECK(isLeader);
+    CHECK(index == 1);
+
+    // 第一条复制请求尚未回复时，再追加第二条日志。
+    CHECK(raft.start("two", &index, &term, &isLeader));
+    CHECK(isLeader);
+    CHECK(index == 2);
+
+    // 推进到超时，Leader 会重发一次，此时 pending 对应包含两条日志的新请求。
+    now += std::chrono::seconds(1);
+    raft.tick(now);
+    CHECK(transport.appendRequests.size() >= 3);
+
+    // 模拟第一条请求的成功回复迟到；它只能确认到索引 1。
+    AppendEntriesReply staleReply;
+    staleReply.term = raft.currentTerm();
+    staleReply.success = true;
+    staleReply.matchIndex = 1;
+    raft.onAppendEntriesReply(1, staleReply);
+
+    // 因此此时只能 apply 第一条日志，不能因为 pending 中有两条日志就提交索引 2。
+    CHECK(applied.size() == 1);
+    CHECK(applied[0] == "one");
+
+    // 再确认当前在途请求，索引 2 才能提交。
+    AppendEntriesReply currentReply;
+    currentReply.term = raft.currentTerm();
+    currentReply.success = true;
+    currentReply.matchIndex = 2;
+    raft.onAppendEntriesReply(1, currentReply);
+
+    CHECK(applied.size() == 2);
+    CHECK(applied[0] == "one");
+    CHECK(applied[1] == "two");
+}
+
 void testSingleNodeCommitAndLateApplyCallback() {
     CaptureTransport transport;
 
@@ -514,6 +591,7 @@ int main() {
     testLeaderFailoverKeepsCommittedLog();
     testPartitionHealsAndOverwritesUncommitted();
     testMultipleCommandsOrdering();
+    testStaleSuccessUsesReportedMatchIndex();
     testSingleNodeCommitAndLateApplyCallback();
 
     if (gFailures == 0) {
