@@ -8,6 +8,10 @@ class Persister {
 public:
     virtual ~Persister() = default;
 
+    // 是否存在持久化状态。不存在时 Raft 使用默认状态启动；
+    // 存在但 load 失败说明状态损坏，不能静默清空。
+    virtual bool exists() const = 0;
+
     virtual bool load(PersistentState* state) = 0;
     virtual bool save(const PersistentState& state) = 0;
 };

@@ -117,7 +117,7 @@ private:
     int lastLogTermLocked() const;
     
     // 节点信息持久化
-    void persistLocked();
+    bool persistLocked();
 
     int id_;
     std::vector<int> peers_;

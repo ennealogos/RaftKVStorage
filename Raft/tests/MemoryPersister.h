@@ -4,6 +4,8 @@
 
 class MemoryPersister : public Persister {
 public:
+    bool exists() const override { return hasState_; }
+
     bool load(PersistentState* state) override {
         if (!hasState_ || state == nullptr) {
             return false;

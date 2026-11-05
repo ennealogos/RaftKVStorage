@@ -36,11 +36,21 @@ Raft::Raft(int id,
       rng_(normalizedSeed(config.seed)),
       now_(Clock::now()) {
     if (persister_ != nullptr) {
-        PersistentState state;
-        if (persister_->load(&state)) {
+        // 不存在旧文件表示这是一个新节点；存在但无法读取则不能静默重置，
+        // 否则可能丢失 term/vote/log，违反 Election Safety。
+        if (persister_->exists()) {
+            PersistentState state;
+            if (!persister_->load(&state)) {
+                std::abort();
+            }
+
             currentTerm_ = state.currentTerm;
             votedFor_ = state.votedFor;
             logs_ = state.logs; // 2b 新增
+
+            // 2C 中这两个值通常都是 0；2D 再做实际快照恢复。
+            snapshotIndex_ = state.snapshot.lastIncludedIndex;
+            snapshotTerm_ = state.snapshot.lastIncludedTerm;
         }
     }
 
@@ -84,7 +94,9 @@ bool Raft::start(const std::string& command,
     logs_.push_back(std::move(entry));
 
     // 持久化
-    persistLocked();
+    if (!persistLocked()) {
+        std::abort();
+    }
 
     // 这条新日志的返回信息
     if (index != nullptr) {
@@ -217,7 +229,9 @@ void Raft::onRequestVote(int from, const RequestVoteArgs& args) {
     if ((votedFor_ == -1 || votedFor_ == args.candidateId) &&
         upToDateLocked(args)) {
         votedFor_ = args.candidateId;
-        persistLocked();
+        if (!persistLocked()) {
+            std::abort();
+        }
         resetElectionTimerLocked();
         reply.voteGranted = true;
     }
@@ -333,7 +347,9 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
 
     // 日志变化后，必须先持久化再回复领导者
     if (changed) {
-        persistLocked();
+        if (!persistLocked()) {
+            std::abort();
+        }
     }
 
     // 4. 更新跟随者的 commitIndex
@@ -520,7 +536,9 @@ void Raft::startElectionLocked() {
     votes_.insert(id_);
 
     // 持久化
-    persistLocked();
+    if (!persistLocked()) {
+        std::abort();
+    }
     // 设置本次选举的截止时间，超时后选举失败
     resetElectionTimerLocked();
 
@@ -565,7 +583,9 @@ void Raft::becomeFollowerLocked(int term) {
 
     // 持久化
     if (persistentChanged) {
-        persistLocked();
+        if (!persistLocked()) {
+            std::abort();
+        }
     }
 }
 
@@ -626,17 +646,20 @@ int Raft::lastLogTermLocked() const {
     return logs_.back().term;
 }
 
-void Raft::persistLocked() {
+bool Raft::persistLocked() {
     if (persister_ == nullptr) {
-        return;
+        // 单测/无持久化模式下没有 Persister，视为成功。
+        return true;
     }
 
     PersistentState state;
     state.currentTerm = currentTerm_;
     state.votedFor = votedFor_;
     state.logs = logs_;
-    // 2C 快照暂未实现；2B 先持久化日志。
-    persister_->save(state);
+    state.snapshot.lastIncludedIndex = snapshotIndex_;
+    state.snapshot.lastIncludedTerm = snapshotTerm_;
+
+    return persister_->save(state);
 }
 
 
