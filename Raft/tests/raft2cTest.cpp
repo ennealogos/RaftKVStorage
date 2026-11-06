@@ -84,6 +84,14 @@ public:
                                 const AppendEntriesReply& reply) override {
         appendReplies.push_back(reply);
     }
+
+    void sendInstallSnapshot(int,
+                             int,
+                             const InstallSnapshotArgs&) override {}
+    void sendInstallSnapshotReply(
+        int,
+        int,
+        const InstallSnapshotReply&) override {}
 };
 
 RaftConfig makeConfig(std::uint32_t seed) {
@@ -98,7 +106,7 @@ void testFilePersisterRoundTrip() {
 
     CHECK(!persister.exists());
 
-    PersistentState input;
+    RaftState input;
     input.currentTerm = 7;
     input.votedFor = 3;
     input.logs.push_back(LogEntry{2, 1, "alpha"});
@@ -108,7 +116,7 @@ void testFilePersisterRoundTrip() {
     CHECK(persister.save(input));
     CHECK(persister.exists());
 
-    PersistentState output;
+    RaftState output;
     CHECK(persister.load(&output));
     CHECK(output.currentTerm == 7);
     CHECK(output.votedFor == 3);
@@ -137,7 +145,7 @@ void testFilePersisterRoundTrip() {
     CHECK(output.logs.size() == 2);
 
     // 快照元数据也应往返。
-    PersistentState snapshotState;
+    RaftState snapshotState;
     snapshotState.currentTerm = 9;
     snapshotState.votedFor = 4;
     snapshotState.snapshot.lastIncludedIndex = 5;
@@ -160,12 +168,12 @@ void testFilePersisterErrors() {
     const std::string path = (dir.path / "raftstate").string();
     FilePersister persister(path);
 
-    PersistentState state;
+    RaftState state;
     state.currentTerm = 1;
     state.votedFor = -1;
     state.logs.push_back(LogEntry{1, 1, "x"});
 
-    PersistentState output;
+    RaftState output;
     CHECK(!persister.exists());
     CHECK(!persister.load(&output));
 
@@ -177,7 +185,7 @@ void testFilePersisterErrors() {
     const std::string tempPath = path + ".tmp";
     std::filesystem::create_directory(tempPath);
 
-    PersistentState newer = state;
+    RaftState newer = state;
     newer.currentTerm = 2;
     newer.logs.push_back(LogEntry{2, 2, "y"});
     CHECK(!persister.save(newer));
@@ -324,7 +332,7 @@ void testMemoryPersisterExistsContract() {
     MemoryPersister persister;
     CHECK(!persister.exists());
 
-    PersistentState state;
+    RaftState state;
     CHECK(!persister.load(&state));
 
     state.currentTerm = 3;
@@ -332,7 +340,7 @@ void testMemoryPersisterExistsContract() {
     CHECK(persister.save(state));
     CHECK(persister.exists());
 
-    PersistentState loaded;
+    RaftState loaded;
     CHECK(persister.load(&loaded));
     CHECK(loaded.currentTerm == 3);
     CHECK(loaded.votedFor == 1);

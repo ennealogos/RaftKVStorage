@@ -16,6 +16,10 @@ constexpr char kMagic[] = "RFTSTATE"; // 魔数
 constexpr std::size_t kMagicLen = sizeof(kMagic) - 1;
 constexpr std::uint32_t kVersion = 1;
 
+constexpr char kSnapshotMagic[] = "RFTSNAP1";
+constexpr std::size_t kSnapshotMagicLen = sizeof(kSnapshotMagic) - 1;
+constexpr std::uint32_t kSnapshotVersion = 1;
+
 // 追加 32 无符号整数到 string 中
 void appendU32(std::string& out, std::uint32_t value) {
     out.push_back(static_cast<char>((value >> 24) & 0xff));
@@ -67,6 +71,68 @@ bool readU32At(const std::string& data, std::size_t offset, std::uint32_t* value
             static_cast<unsigned char>(data[offset + 3]));
 
     return true;
+}
+
+// 提前声明：writeAtomic/readWholeFile 定义在辅助函数之前。
+bool writeAll(int fd, const std::string& data);
+bool readAll(int fd, std::string* data);
+std::string parentDirectory(const std::string& path);
+bool syncDirectory(const std::string& directory);
+
+// 原子写入
+bool writeAtomic(const std::string& path, const std::string& data) {
+    // 临时文件路径
+    const std::string tmpPath = path + ".tmp";
+    // 打开文件
+    const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+
+    // 尝试一次性写入
+    bool ok = writeAll(fd, data);
+
+    // 如果写入成功，将其刷新到磁盘
+    if (ok && ::fsync(fd) != 0) {
+        ok = false;
+    }
+    // 关闭文件
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    // 写入失败或关闭失败，删除该文件
+    if (!ok) {
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+
+    // 重命名临时文件，用其替代就文件
+    if (::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        // 失败删除临时文件
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+    // 将其替代后的文件的信息更新到父目录的磁盘状态中
+    return syncDirectory(parentDirectory(path));
+
+}
+
+// 读取整个文件
+bool readWholeFile(const std::string& path, std::string* data) {
+    if (data == nullptr) {
+        return false;
+    }
+
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+
+    bool ok = readAll(fd, data);
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    return ok;
 }
 
 class Reader {
@@ -237,7 +303,7 @@ repeat logCount:
     command[commandSize]
 checksum[4]       FNV-1a，覆盖前面所有字节
 */
-bool FilePersister::save (const PersistentState& state) {
+bool FilePersister::save (const RaftState& state) {
     
     // 保证路径有效，且 logs 的大小没有超出限制（uint32 的最大值）
     if (path_.empty() || state.logs.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
@@ -298,7 +364,7 @@ bool FilePersister::save (const PersistentState& state) {
 
 
 // 读取文件到 传入的 state
-bool FilePersister::load (PersistentState* state) {
+bool FilePersister::load (RaftState* state) {
     if (state == nullptr) {
         return false;
     }
@@ -349,7 +415,7 @@ bool FilePersister::load (PersistentState* state) {
     }
 
     // 解析数据为 PersistentState
-    PersistentState loaded;
+    RaftState loaded;
     std::uint32_t logCount = 0;
     if (!reader.readI32(&loaded.currentTerm) ||
         !reader.readI32(&loaded.votedFor) ||
@@ -388,6 +454,103 @@ bool FilePersister::load (PersistentState* state) {
         return false;
     }
     *state = std::move(loaded);
+    return true;
+}
+
+
+// 独立文件：path_ + ".snapshot"
+/*
+格式：
+    magic[8]        "RFTSNAP1"
+    version[4]      1
+    lastIncludedIndex[4]
+    lastIncludedTerm[4]
+    dataSize[4]     // dataSize 由 appendString() 自动写入
+    data[dataSize]
+    checksum[4]
+*/
+
+// 保存快照文件
+bool FilePersister::saveSnapshot(const SnapshotMeta& meta, const std::string& data) {
+    if (path_.empty()) {
+        return false;
+    }
+
+    std::string payload;
+
+    payload.append(kSnapshotMagic, kSnapshotMagicLen); // 魔数
+    appendU32(payload, kSnapshotVersion); // 版本号
+    appendI32(payload, meta.lastIncludedIndex); // 快照包含的最新日志
+    appendI32(payload, meta.lastIncludedTerm); // 快照的最新任期
+
+    // appendString 会写入 dataSize 和 data，不要额外 appendU32
+    if (!appendString(payload, data)) {
+        return false;
+    }
+
+    std::string fileData = payload;
+    // 添加校验和
+    appendU32(fileData, fnv1a(payload.data(), payload.size()));
+
+    return writeAtomic(path_ + ".snapshot", fileData);
+}
+
+// 加载快照文件
+bool FilePersister::loadSnapshot(SnapshotMeta* meta, std::string* data) {
+    if (meta == nullptr || data == nullptr || path_.empty()) {
+        return false;
+    }
+
+    // 读取文件
+    std::string bytes;
+    if (!readWholeFile(path_ + ".snapshot", &bytes)) {
+        return false;
+    }
+
+    // 至少需要包含校验和
+    if (bytes.size() < 4) {
+        return false;
+    }
+    // 去掉校验和的大小
+    const std::size_t bodySize = bytes.size() - 4;
+
+    std::uint32_t expectedChecksum = 0;
+    if (!readU32At(bytes, bodySize, &expectedChecksum)) {
+        return false;
+    }
+
+    // 检查数据是否损坏
+    if (fnv1a(bytes.data(), bodySize) != expectedChecksum) {
+        return false;
+    }
+
+    const std::string body = bytes.substr(0, bodySize);
+
+    if (body.size() < kSnapshotMagicLen ||
+        body.compare(0, kSnapshotMagicLen, kSnapshotMagic) != 0) {
+        return false;
+    }
+
+    Reader reader(body, kSnapshotMagicLen);
+
+    std::uint32_t version = 0;
+    SnapshotMeta loadedMeta;
+    std::string loadedData;
+
+    if (!reader.readU32(&version) ||
+        version != kSnapshotVersion ||
+        !reader.readI32(&loadedMeta.lastIncludedIndex) ||
+        !reader.readI32(&loadedMeta.lastIncludedTerm) ||
+        !reader.readString(&loadedData)) {
+        return false;
+    }
+
+    if (!reader.atEnd()) {
+        return false;
+    }
+
+    *meta = loadedMeta;
+    *data = std::move(loadedData);
     return true;
 }
 

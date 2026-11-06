@@ -67,6 +67,15 @@ public:
     // 领导者收到来自其他节点对日志同步 / 心跳的回复
     void onAppendEntriesReply(int from, const AppendEntriesReply& reply);
 
+    // 状态机在 apply 到 index 之后调用
+    // 生成快照(快照包含截止到 index （包含）的所有日志及数据，并删除 日志数组中 index 及其之前的所有日志)
+    bool snapshot(int index, const std::string& data);
+
+    // 收到来自领导者的快照
+    void onInstallSnapshot(int from, const InstallSnapshotArgs& args);
+    // 收到来自跟随者的快照回复
+    void onInstallSnapshotReply(int from, const InstallSnapshotReply& reply);
+
     // 获取节点状态
     Role role() const;
     // 节点记录的任期号
@@ -90,7 +99,7 @@ private:
     // 设置选举超时截止时间（竞选者） 或 发起选举的截止时间（跟随者）
     void resetElectionTimerLocked();
     // 向某节点发送 日志同步消息（领导者调用）
-    void sendAppendEntriesLocked(int peer);
+    void sendNextReplicationLocked(int peer);
 
     // 统计多数派，推进 commitIndex
     void advanceCommitIndexLocked();
@@ -116,8 +125,11 @@ private:
     // 节点日志中最新的任期号
     int lastLogTermLocked() const;
     
-    // 节点信息持久化
+    // Raft 节点信息持久化
     bool persistLocked();
+
+    // 快照相关
+    void sendInstallSnapshotLocked(int peer);
 
     int id_;
     std::vector<int> peers_;
@@ -146,6 +158,7 @@ private:
     // 只需记录发送时间，用于判断是否超时重试。
     struct PendingAppend {
         Clock::time_point sentAt{};
+        bool isSnapshot = false;
     };
     std::map<int, PendingAppend> pendingAppend_; // 每个节点对应的在途 AppendEntry
     int lastApplied_ = 0;
@@ -154,6 +167,9 @@ private:
     // 2C 快照边界；2B 中为 0。
     int snapshotIndex_ = 0;
     int snapshotTerm_ = 0;
+     // 当前快照字节，用于发给落后节点
+    std::string snapshotData_;
+
     std::vector<LogEntry> logs_;
 
     std::set<int> votes_;

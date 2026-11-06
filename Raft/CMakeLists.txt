@@ -33,3 +33,12 @@ target_link_libraries(raft2cTest PRIVATE raft_core pthread)
 target_compile_options(raft2cTest PRIVATE -Wall -Wextra -Wpedantic)
 
 add_test(NAME raft2cTest COMMAND raft2cTest)
+
+add_executable(raft2dTest tests/raft2dTest.cpp)
+target_include_directories(raft2dTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+target_link_libraries(raft2dTest PRIVATE raft_core pthread)
+target_compile_options(raft2dTest PRIVATE -Wall -Wextra -Wpedantic)
+
+add_test(NAME raft2dTest COMMAND raft2dTest)

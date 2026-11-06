@@ -88,6 +88,30 @@ public:
         });
     }
 
+    void sendInstallSnapshot(
+        int from,
+        int to,
+        const InstallSnapshotArgs& args) override {
+        enqueue(from, to, [this, from, to, args] {
+            auto it = nodes_.find(to);
+            if (it != nodes_.end()) {
+                it->second->onInstallSnapshot(from, args);
+            }
+        });
+    }
+
+    void sendInstallSnapshotReply(
+        int from,
+        int to,
+        const InstallSnapshotReply& reply) override {
+        enqueue(from, to, [this, from, to, reply] {
+            auto it = nodes_.find(to);
+            if (it != nodes_.end()) {
+                it->second->onInstallSnapshotReply(from, reply);
+            }
+        });
+    }
+
     // 推进逻辑时间：驱动节点定时器，再投递消息和回复
     void tick(Clock::time_point now) {
         for (auto& [id, node] : nodes_) {

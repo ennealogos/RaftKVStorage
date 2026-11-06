@@ -96,8 +96,8 @@ struct AppendEntriesReply {
 };
 
 
-// 需要持久化的 raft 状态
-struct PersistentState {
+// 需要持久化的 raft 状态，包含任期号，投票信息，日志，快照元数据
+struct RaftState {
     // 当前任期号
     // 任期变化后，必须在发送回复 rpc 之前持久化
     int currentTerm = 0;
@@ -127,4 +127,28 @@ struct ApplyMsg {
     int snapshotIndex = 0;
     // 快照最后日志的 term。
     int snapshotTerm = 0;
+};
+
+// 领导者发送给跟随者的压缩后的快照RPC
+// 当 Follower 需要的日志已经被 Leader 压缩进快照，Leader 不再有那些日志，就只能把快照发给它。
+// 正常情况下仍然使用 AppendEntries，只有 nextIndex <= snapshotIndex_ 时才切换到快照传输。
+struct InstallSnapshotArgs {
+    int term = 0;
+    int leaderId = 0;
+
+    // 快照覆盖到的最后一条日志
+    int lastIncludeIndex = 0;
+    int lastIncludeTerm = 0;
+
+    // 状态机序列化后的快照字节
+    std::string data;
+};
+
+// 对于快照的回复
+struct InstallSnapshotReply {
+    int term = 0;
+    bool success = false;
+
+    // 跟随者当前已经拥有的快照 / 复制进度
+    int matchIndex = 0;
 };

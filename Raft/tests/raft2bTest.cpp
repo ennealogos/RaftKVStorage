@@ -57,6 +57,14 @@ public:
                                 const AppendEntriesReply& reply) override {
         replies.push_back(reply);
     }
+
+    void sendInstallSnapshot(int,
+                             int,
+                             const InstallSnapshotArgs&) override {}
+    void sendInstallSnapshotReply(
+        int,
+        int,
+        const InstallSnapshotReply&) override {}
 };
 
 struct Cluster {
@@ -198,7 +206,7 @@ void testConflictTruncationAndApply() {
     CaptureTransport transport;
 
     MemoryPersister persister;
-    PersistentState state;
+    RaftState state;
     state.currentTerm = 1;
     state.votedFor = -1;
     state.logs.push_back(LogEntry{1, 1, "old"});
@@ -312,7 +320,7 @@ void testConflictTermReplyAndIdempotentAppend() {
     CaptureTransport transport;
 
     MemoryPersister persister;
-    PersistentState state;
+    RaftState state;
     state.currentTerm = 3;
     state.votedFor = -1;
     state.logs.push_back(LogEntry{1, 1, "a"});

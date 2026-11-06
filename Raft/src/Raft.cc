@@ -39,7 +39,7 @@ Raft::Raft(int id,
         // 不存在旧文件表示这是一个新节点；存在但无法读取则不能静默重置，
         // 否则可能丢失 term/vote/log，违反 Election Safety。
         if (persister_->exists()) {
-            PersistentState state;
+            RaftState state;
             if (!persister_->load(&state)) {
                 std::abort();
             }
@@ -51,6 +51,21 @@ Raft::Raft(int id,
             // 2C 中这两个值通常都是 0；2D 再做实际快照恢复。
             snapshotIndex_ = state.snapshot.lastIncludedIndex;
             snapshotTerm_ = state.snapshot.lastIncludedTerm;
+
+            if (snapshotIndex_ > 0) {
+                SnapshotMeta meta;
+                // 读取快照，将元数据存放在 meta 中
+                if (persister_ == nullptr ||
+                    !persister_->loadSnapshot(&meta, &snapshotData_)) {
+                    std::abort();
+                }
+                if (meta.lastIncludedIndex != snapshotIndex_ ||
+                    meta.lastIncludedTerm != snapshotTerm_) {
+                    // raft state 记录的索引与，任期与快照的记录不一致
+                    std::abort();
+                }
+                commitIndex_ = std::max(commitIndex_, snapshotIndex_);
+            }
         }
     }
 
@@ -112,7 +127,7 @@ bool Raft::start(const std::string& command,
 
     // 向所有节点发起日志复制请求
     for (int peer : peers_) {
-        sendAppendEntriesLocked(peer);
+        sendNextReplicationLocked(peer);
     }
     return true;
 }
@@ -133,7 +148,7 @@ void Raft::tick(Clock::time_point now) {
 }
 
 // 向某节点发送日志复制请求
-void Raft::sendAppendEntriesLocked(int peer) {
+void Raft::sendNextReplicationLocked(int peer) {
     // 角色必须是领导者
     if (role_ != Role::Leader) {
         return;
@@ -161,6 +176,13 @@ void Raft::sendAppendEntriesLocked(int peer) {
     }
 
     int nextIndex = std::max(1, nextIt->second);
+
+    // follower 需要的日志已经被 leader 自己压缩掉了
+    if (nextIndex <= snapshotIndex_) {
+        sendInstallSnapshotLocked(peer);
+        return;
+    }
+
     const int lastIndex = lastLogIndexLocked(); // 领导者最新的日志索引
 
     // 说明对应节点的记录与领导者不一致，日志同步请求按照领导者的来发送
@@ -288,11 +310,26 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
         becomeFollowerLocked(args.term);
     }
 
-    // 2b 阶段，检查日志是否一致，回送不一致信息，追加日志到数组中，
-    // 跟随领导者推进 commitIndex 并应用到状态机
+    // 先确认对方是当前任期领导者，再检查快照/日志边界。
+    // 即使 prevLogIndex 已经被本地快照覆盖，也应重置选举计时器。
     role_ = Role::Follower;
     leaderId_ = args.leaderId;
-    resetElectionTimerLocked(); // 重置选举计时器
+    resetElectionTimerLocked();
+
+    // 领导者发送的是已经被本地快照压缩的日志
+    if (args.prevLogIndex < snapshotIndex_) {
+        reply.conflictTerm = -1;
+        reply.conflictIndex = snapshotIndex_ + 1;
+
+        if (transport_ != nullptr) {
+            transport_->sendAppendEntriesReply(id_, from, reply);
+        }
+        return;
+    }
+
+    // 2b 阶段，检查日志是否一致，回送不一致信息，追加日志到数组中，
+    // 跟随领导者推进 commitIndex 并应用到状态机
+    // role_/leaderId_/选举计时器已在上方更新。
 
     // 1. 跟随者的日志太短，需要领导者先发送之前的日志
     const int lastIndex = lastLogIndexLocked();
@@ -306,10 +343,20 @@ void Raft::onAppendEntries(int from, const AppendEntriesArgs& args) {
         return;
     }
 
-    // 2. 跟随者有 prevLogIndex 对应的日志，但是其所属的任期不匹配
-    // 回送冲突的任期号与该任期在日志数组中的第一条日志
-    if (args.prevLogIndex > snapshotIndex_ &&
-        termAtLocked(args.prevLogIndex) != args.prevLogTerm) {
+    // 领导者前一条日志已经被跟随者压缩
+    if (args.prevLogIndex == snapshotIndex_) {
+        if (args.prevLogTerm != snapshotTerm_) {
+            reply.conflictTerm = snapshotTerm_;
+            reply.conflictIndex = snapshotIndex_;
+            if (transport_ != nullptr) {
+                transport_->sendAppendEntriesReply(id_, from, reply);
+            }
+            return;
+        }
+    } else if (termAtLocked(args.prevLogIndex) != args.prevLogTerm) {
+        // args.prevLogIndex > snapshotIndex_
+        // 2. 跟随者有 prevLogIndex 对应的日志，但是其所属的任期不匹配
+        // 回送冲突的任期号与该任期在日志数组中的第一条日志
         const int conflictTerm = termAtLocked(args.prevLogIndex);
         reply.conflictTerm = conflictTerm;
         reply.conflictIndex = firstIndexOfTermLocked(conflictTerm, args.prevLogIndex);
@@ -402,8 +449,9 @@ void Raft::onAppendEntriesReply(int from, const AppendEntriesReply& reply) {
     }
 
     auto pendingIt = pendingAppend_.find(from);
-    if (pendingIt == pendingAppend_.end()) {
+    if (pendingIt == pendingAppend_.end() || pendingIt->second.isSnapshot) {
         // 在映射表中找不到发给 from 对应的请求，说明请求过期或者这是一个重复请求
+        // 或这是一个快照 RPC
         return;
     }
 
@@ -447,7 +495,7 @@ void Raft::onAppendEntriesReply(int from, const AppendEntriesReply& reply) {
     }
 
     // 失败回退后立即重发；成功且有后续日志也立即续发。
-    sendAppendEntriesLocked(from);
+    sendNextReplicationLocked(from);
 }
 
 // 统计多数派，推进 commitIndex
@@ -475,9 +523,22 @@ void Raft::advanceCommitIndexLocked() {
 
 // 把 [lastApplied+1, commitIndex] 推给状态机
 void Raft::applyCommittedLocked() {
-    // 没有回调时不要把 lastApplied_ 推过已提交日志，否则之后设置回调会丢日志
+    // 没有回调时不要把 lastApplied_ 推给已提交日志，否则之后设置回调会丢日志
     if (!applyCallback_) {
         return;
+    }
+
+    // 安装/恢复快照后，状态机可能还落后于 snapshotIndex_
+    if (lastApplied_ < snapshotIndex_) {
+        ApplyMsg msg;
+        msg.snapshotValid = true;
+        msg.snapshot = snapshotData_;
+        msg.snapshotIndex = snapshotIndex_;
+        msg.snapshotTerm = snapshotTerm_;
+
+        // 回调只负责入队，不能在回调中再次调用 Raft，否则可能死锁
+        applyCallback_(msg);
+        lastApplied_ = snapshotIndex_;
     }
 
     while (lastApplied_ < commitIndex_) {
@@ -493,13 +554,228 @@ void Raft::applyCommittedLocked() {
         msg.command = entry->command;
         msg.commandIndex = entry->index;
 
-        if (applyCallback_) {
-            // 回调只负责入队，不能在回调中再次调用 Raft，否则可能死锁
-            applyCallback_(msg);
-            lastApplied_ = newApply;
-        }
+        // 回调只负责入队，不能在回调中再次调用 Raft，否则可能死锁
+        applyCallback_(msg);
+        lastApplied_ = newApply;
     }
 }
+
+// --------------- 快照相关 ---------------
+// 向跟随者发送快照
+void Raft::sendInstallSnapshotLocked(int peer) {
+    if (role_ != Role::Leader || snapshotIndex_ <= 0) {
+        return;
+    }
+
+    // 构造快照 RPC
+    InstallSnapshotArgs args;
+    args.term = currentTerm_;
+    args.leaderId = id_;
+    args.lastIncludeIndex = snapshotIndex_;
+    args.lastIncludeTerm = snapshotTerm_;
+    args.data = snapshotData_;
+
+    // 构造在途 RPC 记录
+    PendingAppend pending;
+    pending.isSnapshot = true;
+    pending.sentAt = now_;
+    pendingAppend_[peer] = pending; // 加入映射表
+
+    if (transport_ != nullptr) {
+        transport_->sendInstallSnapshot(id_, peer, args);
+    }
+}
+
+// 收到了来自其他节点对于接收的快照的回复
+void Raft::onInstallSnapshotReply(int from, const InstallSnapshotReply& reply) {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    // 对方回复带有更大任期，退回跟随者，清空在途映射表
+    if (reply.term > currentTerm_) {
+        becomeFollowerLocked(reply.term);
+        return;
+    }
+
+    // 只有领导者才调用这个回调，并且只处理当前任期的回复
+    if (role_ != Role::Leader || reply.term != currentTerm_) {
+        return;
+    }
+
+    auto it = pendingAppend_.find(from); // 找到对应的纪录项
+    if (it == pendingAppend_.end() || it->second.isSnapshot == false) {
+        return; // 没找到对应的请求，或这不是一个快照请求
+    }
+
+    pendingAppend_.erase(it);
+
+    // 安装快照失败
+    /* 可能有两种情况：
+    1. 重新发送快照
+    因为 nextIndex_[from] <= snapshotIndex_，此时 sendInstallSnapshotLocked() 会再次发送快照。
+
+    2. 发送 AppendEntries 探测对方状态
+    如果 nextIndex_[from] > snapshotIndex_，则发送普通日志复制请求，让 follower 通过冲突回复告诉 Leader 它实际有哪些日志。
+    */
+    if (!reply.success) {
+        // 先根据回复中的信息更新领导者的纪录
+        matchIndex_[from] = std::max(matchIndex_[from], reply.matchIndex);
+        nextIndex_[from] = matchIndex_[from] + 1;
+        // 后续可以增加指数退避，避免不必要的高频重试
+        sendNextReplicationLocked(from);
+        return;
+    }
+
+    const int reportedMatch = std::max(0, std::min(reply.matchIndex, lastLogIndexLocked()));
+    // 更新领导者对于该节点状态的纪录
+    matchIndex_[from] = std::max(matchIndex_[from], reportedMatch);
+    nextIndex_[from] = matchIndex_[from] + 1;
+
+    advanceCommitIndexLocked();
+    // 如果对方还有没同步的日志，继续发送日志同步请求
+    if (nextIndex_[from] <= lastLogIndexLocked()) {
+        sendNextReplicationLocked(from);
+    }
+}
+
+// 跟随者安装快照（收到来自领导者的快照，如果节点已有相同甚至更新的快照，也发送成功回复）
+void Raft::onInstallSnapshot(int from, const InstallSnapshotArgs& args) {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    // 初始化回复状态
+    InstallSnapshotReply reply;
+    reply.term = currentTerm_;
+    reply.success = false;
+    reply.matchIndex = 0;
+
+    // 发来的快照任期更小，拒绝
+    if (args.term < currentTerm_) {
+        if (transport_ != nullptr) {
+            transport_->sendInstallSnapshotReply(id_, from, reply);
+        }
+        return;
+    }
+
+    // 快照中的任期更大，状态应该是跟随者
+    if (args.term > currentTerm_) {
+        becomeFollowerLocked(args.term);
+    }
+
+    //跟随者安装快照
+    role_ = Role::Follower;
+    leaderId_ = args.leaderId;
+    resetElectionTimerLocked();
+
+    // 已经有更新的，或者相同的快照
+    if (args.lastIncludeIndex <= snapshotIndex_) {
+        // 也视作成功
+        reply.term = currentTerm_;
+        reply.success = true;
+        reply.matchIndex = std::max(snapshotIndex_, commitIndex_);
+        if (transport_ != nullptr) {
+            transport_->sendInstallSnapshotReply(id_, from, reply);
+        }
+        return;
+    }
+
+    // 本地已经提交到快照之后的位置，不能用旧快照覆盖已提交状态。
+    // 此时直接确认，让 Leader 继续发送快照之后的日志。
+    if (args.lastIncludeIndex <= commitIndex_) {
+        reply.term = currentTerm_;
+        reply.success = true;
+        reply.matchIndex = commitIndex_;
+        if (transport_ != nullptr) {
+            transport_->sendInstallSnapshotReply(id_, from, reply);
+        }
+        return;
+    }
+
+    // 准备安装快照
+    // 先将发来的快照在本地持久化
+    if (persister_ != nullptr && !persister_->saveSnapshot(
+            SnapshotMeta{args.lastIncludeIndex,
+                         args.lastIncludeTerm},
+            args.data)) {
+        std::abort();
+    }
+
+    // 更新快照信息
+    snapshotIndex_ = args.lastIncludeIndex;
+    snapshotTerm_ = args.lastIncludeTerm;
+    snapshotData_ = args.data;
+
+    // 简单版本，直接清空日志
+    logs_.clear();
+
+    commitIndex_ = std::max(commitIndex_, snapshotIndex_);
+
+    if (!persistLocked()) {
+        std::abort();
+    }
+
+    // 如果已经有回调，这里会把 snapshot 推给状态机；
+    // 没有回调时，等 setApplyCallback 时再推。
+    applyCommittedLocked();
+
+    reply.term = currentTerm_;
+    reply.success = true;
+    reply.matchIndex = snapshotIndex_;
+
+    if (transport_ != nullptr) {
+        transport_->sendInstallSnapshotReply(id_, from, reply);
+    }
+
+}
+
+// 快照生成
+bool Raft::snapshot(int index, const std::string& data) {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    if (index <= snapshotIndex_ || index > commitIndex_ || index > lastApplied_) {
+        // 如果指定的索引已经被压缩，或者超过了最新提交或最新应用的索引，直接返回 false
+        return false;
+    }
+
+    const int snapshotTerm = termAtLocked(index);
+    if (snapshotTerm < 0) {
+        return false;
+    }
+
+    // 先持久化快照文件，再持久化压缩后的 Raft 状态
+    if (persister_ != nullptr &&
+            !persister_->saveSnapshot(SnapshotMeta{index, snapshotTerm}, data)) {
+        std::abort();
+    }
+
+    const int oldSnapshotIndex = snapshotIndex_;
+
+    // 更新节点对快照的记录
+    snapshotIndex_ = index;
+    snapshotTerm_ = snapshotTerm;
+    snapshotData_ = data;
+
+    // 删除 index 及其之前的所有日志
+    const int removeCount = index - oldSnapshotIndex;
+    if (removeCount < 0 || removeCount > static_cast<int>(logs_.size())) {
+        // 计算出的日志删除数量非法
+        std::abort();
+    }
+
+    // 删除日志
+    logs_.erase(logs_.begin(), logs_.begin() + removeCount);
+
+    // 状态机已经 apply 到 index，才允许创建快照
+    lastApplied_ = std::max(lastApplied_, index);
+
+    if (!persistLocked()) {
+        std::abort();
+    }
+
+    return true;
+
+}
+
+
+// -------------------- 基础函数 -------------------------
 
 Role Raft::role() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -521,6 +797,7 @@ bool Raft::isLeader() const {
     return role_ == Role::Leader;
 }
 
+// ----------------- 节点状态流转 ---------------
 void Raft::startElectionLocked() {
     // 自己的竞选任期号就是记录的最新任期号 + 1
     ++currentTerm_;
@@ -563,7 +840,7 @@ void Raft::startElectionLocked() {
     }
 }
 
-
+// 转为跟随者，若输入任期更大，更新自己记录的任期
 void Raft::becomeFollowerLocked(int term) {
     bool persistentChanged = false;
 
@@ -612,7 +889,7 @@ void Raft::becomeLeaderLocked() {
 void Raft::broadcastHeartbeatLocked() {
 
     for (int peer : peers_) {
-        sendAppendEntriesLocked(peer);
+        sendNextReplicationLocked(peer);
     }
 
     nextHeartbeat_ = now_ + std::chrono::milliseconds(heartbeatMs_);
@@ -646,13 +923,14 @@ int Raft::lastLogTermLocked() const {
     return logs_.back().term;
 }
 
+// Raft 节点信息持久化
 bool Raft::persistLocked() {
     if (persister_ == nullptr) {
         // 单测/无持久化模式下没有 Persister，视为成功。
         return true;
     }
 
-    PersistentState state;
+    RaftState state;
     state.currentTerm = currentTerm_;
     state.votedFor = votedFor_;
     state.logs = logs_;
@@ -666,6 +944,9 @@ bool Raft::persistLocked() {
 // --------------- 日志下标工具 -------------------
 // 查询日志全局 index 所属的任期
 int Raft::termAtLocked(int index) const {
+    if (index < 0) {
+        return -1; // 错误，无效的索引
+    }
     // 日志起点（0 表示第一条日志之前）的哨兵任期
     if (index == 0) {
         return 0;
@@ -674,8 +955,8 @@ int Raft::termAtLocked(int index) const {
     // 当前 index 已经被快照覆盖，日志数组中没有这条日志，用快照边界 term 表示
     if (index <= snapshotIndex_) {
         // 当 index == snapShotIndex_ 时正确，但是 < snapShotIndex_ 时，日志已经被压缩，不可查
-        // 需要在后续阶段处理
-        return snapshotTerm_;
+        // 只有快照边界本身可查；更早的日志已经压缩，无法还原
+        return index == snapshotIndex_ ? snapshotTerm_ : -1;
     }
     // 将快照全局 index 转换为 logs_ 数组的下标
     const int arrayIndex = index - snapshotIndex_ - 1;
@@ -717,13 +998,18 @@ int Raft::firstIndexOfTermLocked(int term, int maxIndex) const {
     return index;
 }
 
-// 在日志数组中查找提供任期的最后一条日志的全局索引
+// 在日志数组中查找提供任期的最后一条日志的全局索引(如果日志中找不到，但该任期正好是快照任期，返回 snapshotIndex_)
 int Raft::lastIndexOfTermLocked(int term) const {
     for (int index = lastLogIndexLocked(); index > snapshotIndex_; -- index) {
         if (termAtLocked(index) == term) {
             return index;
         }
     }
+
+    if (snapshotIndex_ > 0 && snapshotTerm_ == term) {
+        return snapshotIndex_;
+    }
+
     return -1;
 }
 

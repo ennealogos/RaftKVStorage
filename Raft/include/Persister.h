@@ -12,6 +12,10 @@ public:
     // 存在但 load 失败说明状态损坏，不能静默清空。
     virtual bool exists() const = 0;
 
-    virtual bool load(PersistentState* state) = 0;
-    virtual bool save(const PersistentState& state) = 0;
+    virtual bool load(RaftState* state) = 0;
+    virtual bool save(const RaftState& state) = 0;
+
+    // 读取 / 保存快照，与 raft state 文件区分开
+    virtual bool loadSnapshot(SnapshotMeta* meta, std::string* data) = 0;
+    virtual bool saveSnapshot(const SnapshotMeta& meta, const std::string& data) = 0;
 };

@@ -25,4 +25,11 @@ public:
     virtual void sendAppendEntriesReply(int from,
                                         int to,
                                         const AppendEntriesReply& reply) = 0;
+
+    // 发送快照
+    virtual void sendInstallSnapshot(int from,
+                                     int to,
+                                     const InstallSnapshotArgs& args) = 0;
+    // 发送快照回复
+    virtual void sendInstallSnapshotReply(int from, int to, const InstallSnapshotReply& reply) = 0;
 };
