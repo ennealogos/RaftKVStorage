@@ -33,6 +33,7 @@ message AppendEntriesReply {
   // success=false 时的快速回退信息（仅这两个字段有意义）
   int32 conflict_term  = 3;  // 冲突位置的任期；-1 表示 follower 没有该位置日志
   int32 conflict_index = 4;  // 该任期的第一条索引；或 lastLogIndex + 1
+  int32 match_index = 5; // 跟随者回复给领导者的自己已经确认同步的日志
 }
 
 // ============================================================
@@ -67,6 +68,8 @@ message InstallSnapshotArgs {
 
 message InstallSnapshotReply {
   int32 term = 1;
+  bool success = 2;
+  int32 match_index = 5;
 }
 
 // ============================================================

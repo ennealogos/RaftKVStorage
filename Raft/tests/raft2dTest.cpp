@@ -138,30 +138,129 @@ void testFileSnapshotPersistence() {
     const std::string data = std::string("snapshot\0\ndata", 14);
     const SnapshotMeta meta{7, 3};
 
-    CHECK(!persister.loadSnapshot(nullptr, nullptr));
-
     CHECK(persister.saveSnapshot(meta, data));
+    CHECK(!persister.loadSnapshot(meta, nullptr));
 
-    SnapshotMeta loadedMeta;
     std::string loadedData;
-    CHECK(persister.loadSnapshot(&loadedMeta, &loadedData));
-    CHECK(loadedMeta.lastIncludedIndex == 7);
-    CHECK(loadedMeta.lastIncludedTerm == 3);
+    CHECK(persister.loadSnapshot(meta, &loadedData));
     CHECK(loadedData == data);
 
+    // 文件名匹配但内容中的任期不同，也必须拒绝。
+    const std::string path = persister.snapshotPath(meta);
+    const SnapshotMeta wrongTerm{7, 4};
+    writeFile(persister.snapshotPath(wrongTerm), readFile(path));
+    CHECK(!persister.loadSnapshot(wrongTerm, &loadedData));
+
     // 损坏快照文件应被拒绝。
-    const std::string path = (dir.path / "raftstate.snapshot").string();
     std::string bytes = readFile(path);
     CHECK(bytes.size() > 8);
     if (bytes.size() > 8) {
         bytes[bytes.size() / 2] ^= 0x5a;
         writeFile(path, bytes);
-        CHECK(!persister.loadSnapshot(&loadedMeta, &loadedData));
+        CHECK(!persister.loadSnapshot(meta, &loadedData));
     }
 
     // 不存在的快照文件。
     FilePersister missing((dir.path / "other" / "raftstate").string());
-    CHECK(!missing.loadSnapshot(&loadedMeta, &loadedData));
+    CHECK(!missing.loadSnapshot(meta, &loadedData));
+}
+
+// 内存和磁盘使用同一套版本匹配、删除和清理规则。
+void checkSnapshotVersions(Persister& persister) {
+    const SnapshotMeta old{7, 2};
+    const SnapshotMeta keep{7, 3};
+    const SnapshotMeta newer{8, 3};
+    std::string data;
+
+    CHECK(persister.saveSnapshot(old, "old"));
+    CHECK(persister.saveSnapshot(keep, "keep"));
+    CHECK(persister.saveSnapshot(newer, "newer"));
+    CHECK(!persister.loadSnapshot(keep, nullptr));
+    CHECK(!persister.loadSnapshot({7, 4}, &data));
+
+    // 引用不存在或不合法时，即使有其他可读版本也不能清理。
+    CHECK(!persister.cleanupSnapshot({9, 4}));
+    CHECK(!persister.cleanupSnapshot({0, 1}));
+    CHECK(persister.loadSnapshot(old, &data) && data == "old");
+    CHECK(persister.loadSnapshot(keep, &data) && data == "keep");
+    CHECK(persister.loadSnapshot(newer, &data) && data == "newer");
+
+    CHECK(persister.removeSnapshot(old));
+    CHECK(persister.removeSnapshot(old));
+    CHECK(!persister.loadSnapshot(old, &data));
+    CHECK(persister.loadSnapshot(keep, &data) && data == "keep");
+    CHECK(persister.loadSnapshot(newer, &data) && data == "newer");
+
+    CHECK(persister.cleanupSnapshot(keep));
+    CHECK(persister.cleanupSnapshot(keep));
+    CHECK(!persister.loadSnapshot(newer, &data));
+    CHECK(persister.loadSnapshot(keep, &data) && data == "keep");
+    CHECK(persister.cleanupSnapshot({0, 0}));
+    CHECK(!persister.loadSnapshot(keep, &data));
+}
+
+void testSnapshotCleanup() {
+    MemoryPersister memory;
+    checkSnapshotVersions(memory);
+    CHECK(!memory.hasSnapshot());
+
+    TempDir dir("cleanup");
+    FilePersister disk((dir.path / "raftstate").string());
+    const auto tmp = disk.snapshotPath({12, 4}) + ".tmp";
+    const auto backup = disk.snapshotPath({8, 3}) + ".bak";
+    const auto unrelated = dir.path / "raftstate100.3";
+    const auto otherNode = dir.path / "raftstate2.snapshot.8.3";
+    writeFile(tmp, "partial");
+    writeFile(backup, "backup");
+    writeFile(unrelated, "unrelated");
+    writeFile(otherNode, "other");
+
+    checkSnapshotVersions(disk);
+    CHECK(!std::filesystem::exists(tmp));
+    CHECK(readFile(backup) == "backup");
+    CHECK(readFile(unrelated) == "unrelated");
+    CHECK(readFile(otherNode) == "other");
+}
+
+void checkSnapshotRestart(Persister& persister) {
+    const SnapshotMeta old{3, 1};
+    const SnapshotMeta next{5, 2};
+    RaftState state;
+    state.currentTerm = 2;
+    state.snapshot = old;
+    CHECK(persister.saveSnapshot(old, "three"));
+    CHECK(persister.save(state));
+    CHECK(persister.saveSnapshot(next, "five"));
+    std::string data;
+
+    // 中断点 1：新快照已经写入，状态文件仍引用旧快照。
+    {
+        Raft restarted(0, {}, nullptr, &persister);
+        std::vector<ApplyMsg> applied;
+        restarted.setApplyCallback([&](const ApplyMsg& msg) { applied.push_back(msg); });
+        CHECK(applied.size() == 1 && hasSnapshotMessage(applied, "three"));
+        CHECK(persister.loadSnapshot(old, &data) && data == "three");
+        CHECK(!persister.loadSnapshot(next, &data));
+    }
+
+    // 中断点 2：状态文件已切换，旧快照还没删除。
+    CHECK(persister.saveSnapshot(next, "five"));
+    state.snapshot = next;
+    CHECK(persister.save(state));
+    Raft restarted(0, {}, nullptr, &persister);
+    std::vector<ApplyMsg> applied;
+    restarted.setApplyCallback([&](const ApplyMsg& msg) { applied.push_back(msg); });
+    CHECK(applied.size() == 1 && hasSnapshotMessage(applied, "five"));
+    CHECK(persister.loadSnapshot(next, &data) && data == "five");
+    CHECK(!persister.loadSnapshot(old, &data));
+}
+
+void testInterruptedSnapshotRestart() {
+    MemoryPersister memory;
+    checkSnapshotRestart(memory);
+    TempDir dir("interrupted");
+    FilePersister disk((dir.path / "raftstate").string());
+    checkSnapshotRestart(disk);
 }
 
 void testInstallSnapshotBasic() {
@@ -234,6 +333,15 @@ void testInstallSnapshotBasic() {
         CHECK(applied[1].command == "four");
         CHECK(applied[1].commandIndex == 4);
     }
+
+    // 再次安装更新的快照后，旧版本应立即回收。
+    args.lastIncludeIndex = 5;
+    args.lastIncludeTerm = 2;
+    args.data = "snap-5";
+    CHECK(node.handleInstallSnapshot(1, args).success);
+    std::string data;
+    CHECK(!persister.loadSnapshot({3, 1}, &data));
+    CHECK(persister.loadSnapshot({5, 2}, &data) && data == "snap-5");
 }
 
 void testStaleSnapshotDoesNotOverwriteCommittedState() {
@@ -360,6 +468,7 @@ void testLocalSnapshotAndRestart() {
         CHECK(node.start("three", &index, &term, &isLeader));
 
         CHECK(applied.size() == 3);
+        CHECK(node.snapshot(1, "snap-1"));
         CHECK(node.snapshot(3, "snap-3"));
 
         RaftState savedState;
@@ -368,10 +477,9 @@ void testLocalSnapshotAndRestart() {
         CHECK(savedState.snapshot.lastIncludedTerm > 0);
         CHECK(savedState.logs.empty());
 
-        SnapshotMeta savedMeta;
         std::string savedData;
-        CHECK(persister.loadSnapshot(&savedMeta, &savedData));
-        CHECK(savedMeta.lastIncludedIndex == 3);
+        CHECK(!persister.loadSnapshot({1, term}, &savedData));
+        CHECK(persister.loadSnapshot(savedState.snapshot, &savedData));
         CHECK(savedData == "snap-3");
     }
 
@@ -499,6 +607,8 @@ void testLeaderShipsSnapshotToLaggingFollower() {
 
 int main() {
     testFileSnapshotPersistence();
+    testSnapshotCleanup();
+    testInterruptedSnapshotRestart();
     testInstallSnapshotBasic();
     testStaleSnapshotDoesNotOverwriteCommittedState();
     testSnapshotBoundaryAppendEntries();

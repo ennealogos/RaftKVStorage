@@ -9,6 +9,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <charconv>
+#include <filesystem>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 // 匿名命名空间的工具类与函数
 namespace {
@@ -262,6 +267,11 @@ bool syncDirectory(const std::string& directory) {
 }
 } // namespace
 
+std::string FilePersister::snapshotPath(const SnapshotMeta& meta) const {
+    return path_ + ".snapshot." + std::to_string(meta.lastIncludedIndex) + "." +
+            std::to_string(meta.lastIncludedTerm);
+}
+
 FilePersister::FilePersister(std::string path) 
     : path_(std::move(path)) {}
 
@@ -492,18 +502,23 @@ bool FilePersister::saveSnapshot(const SnapshotMeta& meta, const std::string& da
     // 添加校验和
     appendU32(fileData, fnv1a(payload.data(), payload.size()));
 
-    return writeAtomic(path_ + ".snapshot", fileData);
+    std::string filePath = snapshotPath(meta);
+
+    return writeAtomic(filePath, fileData);
 }
 
 // 加载快照文件
-bool FilePersister::loadSnapshot(SnapshotMeta* meta, std::string* data) {
-    if (meta == nullptr || data == nullptr || path_.empty()) {
+bool FilePersister::loadSnapshot(const SnapshotMeta& expected, std::string* data) {
+    if (data == nullptr || path_.empty()) {
         return false;
     }
 
+    // 构造正确的路径
+    std::string filePath = snapshotPath(expected);
+
     // 读取文件
     std::string bytes;
-    if (!readWholeFile(path_ + ".snapshot", &bytes)) {
+    if (!readWholeFile(filePath, &bytes)) {
         return false;
     }
 
@@ -549,8 +564,170 @@ bool FilePersister::loadSnapshot(SnapshotMeta* meta, std::string* data) {
         return false;
     }
 
-    *meta = loadedMeta;
+    if (loadedMeta.lastIncludedIndex != expected.lastIncludedIndex ||
+        loadedMeta.lastIncludedTerm != expected.lastIncludedTerm) {
+            return false;
+    }
+
     *data = std::move(loadedData);
     return true;
+}
+
+// 删除指定版本的快照（正常生成或安装新快照之后，精确删除上一个版本）
+bool FilePersister::removeSnapshot(const SnapshotMeta& meta) {
+    // 之前没有生成过快照
+    if (meta.lastIncludedIndex <= 0) {
+        return true;
+    }
+
+    if (path_.empty()) {
+        return false; // 没有指定快照的保存目录
+    }
+
+    const std::string file_path = snapshotPath(meta);
+
+    if (::unlink(file_path.c_str()) != 0) {
+        // 文件不存在，视作删除成功
+        if (errno == ENOENT) {
+            return true;
+        }
+
+        return false;
+    }
+
+    return syncDirectory(parentDirectory(path_));
+}
+
+// 清理当前状态未引用的快照（节点启动恢复成功之后，扫描目录，清理遗留文件）
+// keep 为当前 raft 状态引用的快照，需要保留
+bool FilePersister::cleanupSnapshot(const SnapshotMeta& keep) {
+    namespace fs = std::filesystem;
+
+    if (path_.empty()) {
+        return false;
+    }
+
+    // {0, 0} 说明的当前节点的 RaftState 未引用任何快照
+    const bool noSnapshot = keep.lastIncludedIndex == 0 && keep.lastIncludedTerm == 0;
+
+    // 检查当前引用的快照元数据是否合法
+    if (!noSnapshot && (keep.lastIncludedIndex <= 0 || keep.lastIncludedTerm <=0)) {
+        // 引用了快照，但是快照元数据不合法
+        return false;
+    }
+
+    // 1. 获取快照所在目录，文件名前缀，需要保留的文件名
+    const std::string dir = parentDirectory(path_); // 快照所在目录
+
+    const std::string prefix = fs::path(path_).filename().string() + ".snapshot.";
+
+    const std::string active = fs::path(snapshotPath(keep)).filename().string(); // 当前引用的文件
+
+    // 辅助匿名函数，用于检查快照后缀中的 index 与 term 是否为合法的正整数
+    auto validNumber = [](std::string_view s) {
+        if (s.empty() || s.front() == '0') {
+            return false;
+        }
+
+        int n = 0;
+        const char* end = s.data() + s.size();
+
+        auto [ptr, err] = std::from_chars(s.data(), end, n);
+
+        return err == std::errc{} && ptr == end && n > 0;
+    };
+
+    // 当前引用快照是否存在
+    bool foundActive = noSnapshot;
+    // 待删除的文件集合
+    std::vector<fs::path> pending;
+
+    // 3. 创建目录迭代器
+    std::error_code ec;
+    fs::directory_iterator it (dir, ec), end;
+
+    if (ec) {
+        return false;
+    }
+
+    // 遍历目录，收集需要删除的文件
+    for (; it != end; it.increment(ec)) {
+
+        // 获取文件名（不包含目录路径）
+        const std::string name = it->path().filename().string();
+
+        // 前缀不匹配，说明这个文件不属于当前节点
+        if (!name.starts_with(prefix)) {
+            continue;
+        }
+
+        // 跳过目录，符号链接等非普通文件
+        const auto status = it->symlink_status(ec);
+        if (ec) return false;
+
+        if (!fs::is_regular_file(status)) {
+            continue;
+        }
+
+        // 保留当前 raft 状态引用的文件
+        if (name == active) {
+            foundActive = true;
+            continue;
+        }
+
+        // 5. 去掉文件名前缀
+        // raftstate.snapshot.100.3 -> 100.3
+        std::string_view suffix = name;
+        suffix.remove_prefix(prefix.size());
+
+        // 处理宕机时遗留的临时文件
+        // 100.3.tmp -> 100.3
+        if (suffix.ends_with(".tmp")) {
+            suffix.remove_suffix(4); // 直接去掉临时文件后缀
+        }
+
+        // 6. 检查剩余的文件名是否符合 index.term 的格式
+        const auto dot = suffix.find('.');
+
+        if (dot == std::string_view::npos ||
+            !validNumber(suffix.substr(0, dot)) ||
+            !validNumber(suffix.substr(dot+1))) {
+                continue;
+        }
+        // 找到的属于当前节点的无效快照或遗留临时文件
+        pending.push_back(it->path());
+    }
+
+    // 7. 目录遍历失败，或找不到当前有效文件，放弃本次清理，避免误删
+    // 如果当前引用的快照已经丢失，那么剩下的，即使是旧快照也不应该继续删除
+    if (ec || !foundActive) {
+        return false;
+    }
+
+    // 没有需要删除的文件
+    if (pending.empty()) {
+        return true;
+    }
+
+    // 8. 确保当前状态文件的目录项已经持久化
+    if (!syncDirectory(dir)) {
+        return false;
+    }
+
+    // 9. 批量删除无效快照
+    bool ok = true;
+
+    for (const auto& file : pending) {
+        if (::unlink(file.c_str()) != 0 && errno != ENOENT) {
+            ok = false;
+        }
+    }
+
+    // 10. 同步父目录，持久化删除操作
+    if (!syncDirectory(dir)) {
+        ok = false;
+    }
+
+    return ok;
 }
 

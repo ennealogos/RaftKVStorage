@@ -2,7 +2,6 @@
 # RPC 模块
 # proto 生成 + 编解码 + Provider/Channel + 测试
 # ============================================================
-find_package(Protobuf REQUIRED)
 
 set(PROTO_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/proto/raft.proto
@@ -23,6 +22,14 @@ target_include_directories(rpc_proto
 
 target_link_libraries(rpc_proto PUBLIC protobuf::libprotobuf)
 
+add_executable(protoSmokeTest tests/protoSmokeTest.cpp)
+target_link_libraries(protoSmokeTest PRIVATE rpc_proto)
+add_test(NAME protoSmokeTest COMMAND protoSmokeTest)
+
+if(NOT RAFTKV_WITH_NETLIB)
+    return()
+endif()
+
 # ============================================================
 # RPC 框架库
 # ============================================================
@@ -42,9 +49,6 @@ target_link_libraries(rpc PUBLIC rpc_proto netlib protobuf::libprotobuf pthread)
 # ============================================================
 # 测试
 # ============================================================
-add_executable(protoSmokeTest tests/protoSmokeTest.cpp)
-target_link_libraries(protoSmokeTest PRIVATE rpc_proto)
-
 add_executable(rpcCodecTest tests/rpcCodecTest.cpp)
 target_link_libraries(rpcCodecTest PRIVATE rpc)
 
@@ -77,7 +81,6 @@ target_link_libraries(rpcReconnectTest PRIVATE
     rpc rpc_test_proto netlib protobuf::libprotobuf pthread)
 add_dependencies(rpcReconnectTest rpcEchoServer)
 
-add_test(NAME protoSmokeTest COMMAND protoSmokeTest)
 add_test(NAME rpcCodecTest COMMAND rpcCodecTest)
 add_test(NAME rpcIntegrationTest COMMAND rpcIntegrationTest)
 add_test(NAME rpcCrossProcessTest

@@ -118,6 +118,13 @@ struct ApplyMsg {
     std::string command;
     // 命令对应的全局日志索引
     int commandIndex = 0;
+    // 该日志条目对应的任期
+    /*
+    解决的问题：当任期1 的leader 在索引 1 追加日志 A，尚未得到多数派确认，客户端正在等待。
+    任期2 的新 leader 在相同位置的索引1 追加日志 B，覆盖了A，得到了确认，旧 leader 同样接收并确认了 B。
+    然后客户端收到了成功的返回，但是添加的日志却是 B
+    */
+    int commandTerm = 0;
 
     // true 表示这是一条快照安装消息。
     bool snapshotValid = false;

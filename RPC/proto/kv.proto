@@ -37,6 +37,7 @@ message GetReply {
     OK               = 0;
     ERR_NO_KEY       = 1;
     ERR_WRONG_LEADER = 2;  // 客户端换节点重试
+    ERR_INTERNAL     = 3;
   }
 
   Code  code        = 1;
@@ -53,8 +54,10 @@ message PutAppendArgs {
 
 message PutAppendReply {
   enum Code {
-    OK               = 0;
-    ERR_WRONG_LEADER = 1;
+    OK                   = 0;
+    ERR_WRONG_LEADER     = 1;
+    ERR_INVALID_ARGUMENT = 2;
+    ERR_INTERNAL         = 3;
   }
 
   Code  code        = 1;

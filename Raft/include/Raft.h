@@ -59,11 +59,14 @@ public:
 
     // 收到其他节点的 RPC
     // 收到其他节点的投票请求
-    void onRequestVote(int from, const RequestVoteArgs& args);
+    RequestVoteReply handleRequestVote(int from, const RequestVoteArgs& args); // 核心处理，返回回复对象
+    void onRequestVote(int from, const RequestVoteArgs& args); // 调用 handler，通过 transport_ 发送 RPC
     // 收到来自其他节点的投票
     void onRequestVoteReply(int from, const RequestVoteReply& reply);
+
     // 收到来自领导者的日志同步 / 心跳
-    void onAppendEntries(int from, const AppendEntriesArgs& args);
+    AppendEntriesReply handleAppendEntries(int from, const AppendEntriesArgs& args); // 核心处理，生成回复
+    void onAppendEntries(int from, const AppendEntriesArgs& args); // 发送回复
     // 领导者收到来自其他节点对日志同步 / 心跳的回复
     void onAppendEntriesReply(int from, const AppendEntriesReply& reply);
 
@@ -72,7 +75,8 @@ public:
     bool snapshot(int index, const std::string& data);
 
     // 收到来自领导者的快照
-    void onInstallSnapshot(int from, const InstallSnapshotArgs& args);
+    InstallSnapshotReply handleInstallSnapshot(int from, const InstallSnapshotArgs& args); // 核心处理，生成回复
+    void onInstallSnapshot(int from, const InstallSnapshotArgs& args); // 通过网络发送回复
     // 收到来自跟随者的快照回复
     void onInstallSnapshotReply(int from, const InstallSnapshotReply& reply);
 

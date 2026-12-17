@@ -1,0 +1,67 @@
+name: Build and test
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The NetLib repository may be private. Use its pinned commit, and
+      # only provide a read-only token to trusted builds of main.
+      - name: Determine NetLib access
+        id: netlib
+        env:
+          HAS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.NETLIB_READ_TOKEN != '' }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          echo "revision=$(git rev-parse HEAD:NetLib)" >> "$GITHUB_OUTPUT"
+          if [[ "$HAS_TOKEN" == true ]] || git ls-remote --exit-code https://github.com/ennealogos/NetLib.git HEAD; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::NetLib unavailable. TCP RPC targets and tests will be skipped."
+            echo "NetLib unavailable. Only Protobuf, Storage, Raft core and KV tests ran." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check out pinned NetLib
+        if: steps.netlib.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ennealogos/NetLib
+          ref: ${{ steps.netlib.outputs.revision }}
+          path: NetLib
+          token: ${{ github.ref == 'refs/heads/main' && secrets.NETLIB_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake protobuf-compiler libprotobuf-dev jq
+
+      - name: Configure full build
+        if: steps.netlib.outputs.enabled == 'true'
+        run: cmake -S . -B build
+
+      - name: Configure core build without TCP RPC
+        if: steps.netlib.outputs.enabled != 'true'
+        run: cmake -S . -B build -DRAFTKV_WITH_NETLIB=OFF
+
+      - name: Build and check test registration
+        run: |
+          cmake --build build --parallel 2
+          jq -e 'any(.[]; .file | endswith("/Raft/src/kv/KvServer.cc"))' build/compile_commands.json
+          ctest --test-dir build --show-only=json-v1 > build/tests.json
+          jq -e 'any(.tests[]; .name == "kvServerTest")' build/tests.json
+          if [[ "${{ steps.netlib.outputs.enabled }}" == true ]]; then
+            jq -e 'any(.tests[]; .name == "raftRpcIntegrationTest")' build/tests.json
+          fi
+
+      - name: Run all configured tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 90

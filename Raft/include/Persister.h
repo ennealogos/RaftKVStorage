@@ -16,6 +16,12 @@ public:
     virtual bool save(const RaftState& state) = 0;
 
     // 读取 / 保存快照，与 raft state 文件区分开
-    virtual bool loadSnapshot(SnapshotMeta* meta, std::string* data) = 0;
     virtual bool saveSnapshot(const SnapshotMeta& meta, const std::string& data) = 0;
+    virtual bool loadSnapshot(const SnapshotMeta& expected, std::string* data) = 0;
+
+    // 删除指定版本的快照（正常生成或安装新快照之后，精确删除上一个版本）
+    virtual bool removeSnapshot(const SnapshotMeta& meta) = 0;
+    // 清理当前状态未引用的快照（节点启动恢复成功之后，扫描目录，清理遗留文件）
+    virtual bool cleanupSnapshot(const SnapshotMeta& keep) = 0;
+
 };

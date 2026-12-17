@@ -7,8 +7,13 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 enable_testing()
 
+find_package(Protobuf REQUIRED)
+
 # 网络库（Reactor 模式）
-add_subdirectory(NetLib)
+option(RAFTKV_WITH_NETLIB "Build TCP RPC libraries and integration tests" ON)
+if(RAFTKV_WITH_NETLIB)
+    add_subdirectory(NetLib)
+endif()
 
 # RPC 框架与协议
 add_subdirectory(RPC)
