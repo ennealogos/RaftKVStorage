@@ -44,12 +44,12 @@ Raft::Raft(int id,
             if (!persister_->load(&state)) {
                 std::abort();
             }
-            // 恢复任期、投票、日志、快照元数据
+            // 1. 恢复Raft 节点状态：任期、投票、日志、快照元数据
             currentTerm_ = state.currentTerm;
             votedFor_ = state.votedFor;
             logs_ = state.logs; // 2b 新增
 
-            // 2C 中这两个值通常都是 0；2D 再做实际快照恢复。
+            // 2. 恢复快照。
             snapshotIndex_ = state.snapshot.lastIncludedIndex;
             snapshotTerm_ = state.snapshot.lastIncludedTerm;
 
@@ -307,7 +307,7 @@ void Raft::onRequestVoteReply(int from, const RequestVoteReply& reply) {
     }
 }
 
- AppendEntriesReply Raft::handleAppendEntries(int from, const AppendEntriesArgs& args) {
+AppendEntriesReply Raft::handleAppendEntries(int from, const AppendEntriesArgs& args) {
     std::lock_guard<std::mutex> lock(mu_);
 
     AppendEntriesReply reply;
@@ -400,22 +400,16 @@ void Raft::onRequestVoteReply(int from, const RequestVoteReply& reply) {
         }
     }
 
-    // 4. 更新跟随者的 commitIndex
-    // 如果发现领导者的 commitIndex 进行了推进，跟随者也推进 commitIndex 并应用到状态机
-    if (args.leaderCommit > commitIndex_) {
-        // 不能超过本地的最新日志索引
-        commitIndex_ = std::min(args.leaderCommit, lastLogIndexLocked());
-        // 应用提交
+    // 只允许提交本次确认匹配的前缀，快照之后保留的本地后缀仍有可能冲突。
+    reply.matchIndex = args.prevLogIndex + static_cast<int>(args.entries.size());
+    const int confirmed = std::min(args.leaderCommit, reply.matchIndex);
+    if (confirmed > commitIndex_) {
+        commitIndex_ = confirmed;
         applyCommittedLocked();
     }
 
     reply.term = currentTerm_;
     reply.success = true;
-
-    // 只报告本次请求实际确认到的位置；即使跟随者还有额外日志，
-    // 领导者也不会在未验证的情况下把它们算作已匹配。
-    reply.matchIndex = args.prevLogIndex + static_cast<int>(args.entries.size());
-
     return reply;
  }
 
@@ -651,13 +645,20 @@ InstallSnapshotReply Raft::handleInstallSnapshot(int from, const InstallSnapshot
         snapshotTerm_
     };
 
+    // 重启后 commitIndex 可能只恢复到旧快照边界。边界日志相同则保留其后缀，
+    // 由后续 AppendEntries 确认或截断，避免丢弃已持久化而尚未重放的条目。
+    if (args.lastIncludeIndex <= lastLogIndexLocked() &&
+        termAtLocked(args.lastIncludeIndex) == args.lastIncludeTerm) {
+        logs_.erase(logs_.begin(), logs_.begin() + (args.lastIncludeIndex - snapshotIndex_));
+    } else {
+        logs_.clear();
+    }
+
     // 更新快照信息
     snapshotIndex_ = args.lastIncludeIndex;
     snapshotTerm_ = args.lastIncludeTerm;
     snapshotData_ = args.data;
-
-    // 简单版本，直接清空日志
-    logs_.clear();
+    receivedSnapshotBytes_ += args.data.size();
 
     commitIndex_ = std::max(commitIndex_, snapshotIndex_);
 
@@ -808,6 +809,12 @@ bool Raft::snapshot(int index, const std::string& data) {
 
 
 // -------------------- 基础函数 -------------------------
+
+Raft::Progress Raft::progress() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {currentTerm_, leaderId_, lastLogIndexLocked(), commitIndex_, snapshotIndex_,
+            role_ == Role::Leader, receivedSnapshotBytes_};
+}
 
 Role Raft::role() const {
     std::lock_guard<std::mutex> lock(mu_);

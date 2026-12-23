@@ -1,4 +1,5 @@
 #include "kv/KvServer.h"
+#include "FilePersister.h"
 
 #include <algorithm>
 #include <chrono>
@@ -102,6 +103,7 @@ void KvServer::start() {
         return;
     }
 
+    draining_ = false;
     // 关键顺序：必须先设置回调，再启动线程。
     // setApplyCallback() 内部会把"已提交但尚未 apply"的日志同步推给回调，
     // 此时 applyThread_ 还没起来，消息先堆在 queue_ 里，之后由线程处理。
@@ -122,8 +124,21 @@ void KvServer::start() {
     applyThread_ = std::thread([this] { applyLoop(); });
 }
 
+void KvServer::beginShutdown() {
+    std::lock_guard lock(waitMtx_);
+    draining_ = true;
+    for (auto& [_, waiter] : waiters_) {
+        std::lock_guard guard(waiter->mtx);
+        waiter->done = true;
+        waiter->matched = false;
+        waiter->cv.notify_all();
+    }
+    waiters_.clear();
+}
+
 void KvServer::stop() {
     if (!running_.load()) return;
+    beginShutdown();
     // 先解除回调，等 Raft 锁内的最后一次投递完成，再排空队列。
     if (raft_ != nullptr) {
         raft_->setApplyCallback(nullptr);
@@ -186,6 +201,17 @@ void KvServer::applyOne (const ApplyMsg& msg) {
         if (!loadSnapshot(msg.snapshot, msg.snapshotIndex)) {
             failApply(msg, "invalid snapshot or index mismatch");
         }
+        // 安装快照跳过的日志无法再逐条匹配，相关客户端需要用原 ID 重试。
+        std::lock_guard lock(waitMtx_);
+        publishedIndex_ = msg.snapshotIndex;
+        for (auto it = waiters_.begin(); it != waiters_.end() && it->first.index <= publishedIndex_;) {
+            auto waiter = it->second;
+            it = waiters_.erase(it);
+            std::lock_guard guard(waiter->mtx);
+            waiter->done = true;
+            waiter->matched = false;
+            waiter->cv.notify_all();
+        }
         return;
     }
 
@@ -213,13 +239,12 @@ void KvServer::applyOne (const ApplyMsg& msg) {
     {
         std::lock_guard<std::mutex> lock(waitMtx_);
 
-        // 缓存结果：覆盖"apply 已完成、waiter 还没注册"的时间窗口
-        ProposalKey key {msg.commandIndex, msg.commandTerm};
-        appliedResults_[key] = CachedResult{result, op.client_id(), op.request_id()};
-
-        // 简单限流，避免缓存无限增长
-        while (appliedResults_.size() > kMaxCachedResults) {
-            appliedResults_.erase(appliedResults_.begin());
+        ProposalKey key{msg.commandIndex, msg.commandTerm};
+        publishedIndex_ = msg.commandIndex;
+        if (!waiters_.contains(key)) {
+            appliedResults_[key] = CachedResult{result, op.client_id(), op.request_id()};
+            if (appliedResults_.size() > kMaxCachedResults)
+                appliedResults_.erase(appliedResults_.begin());
         }
 
         // 同一索引已被更高任期的提案占用，立即唤醒旧提案的等待者。
@@ -355,6 +380,8 @@ bool KvServer::waitApplied(const ProposalKey& key,
             return true;
         }
 
+        // 索引已被覆盖、快照跳过或结果已淘汰，继续等待也不会再被唤醒。
+        if (draining_ || key.index <= publishedIndex_) return false;
         // 没找到就加入请求等待表
         waiters_[key] = waiter;
     }
@@ -563,6 +590,26 @@ void KvServer::maybeSnapshot() {
 //对外 RPC
 // --------------------------------------------------------
 
+void KvServer::Status(google::protobuf::RpcController*, const kvrpc::StatusArgs*,
+                      kvrpc::StatusReply* reply, google::protobuf::Closure* done) {
+    const auto p = raft_->progress();
+    reply->set_id(nodeId_);
+    reply->set_term(p.term);
+    reply->set_leader(p.leader);
+    reply->set_is_leader(p.isLeader);
+    reply->set_last_index(p.lastIndex);
+    reply->set_commit(p.commitIndex);
+    reply->set_snapshot(p.snapshotIndex);
+    reply->set_received_snapshot_bytes(p.receivedSnapshotBytes);
+    {
+        std::lock_guard<std::mutex> lock(stateMtx_);
+        reply->set_applied(appliedIndex_);
+    }
+    reply->set_written_bytes(FilePersister::writtenBytes());
+    reply->set_fsyncs(FilePersister::fsyncCalls());
+    finish(done);
+}
+
 void KvServer::Get(google::protobuf::RpcController* controller,
                    const kvrpc::GetArgs* request,
                    kvrpc::GetReply* response,
@@ -588,6 +635,7 @@ void KvServer::Get(google::protobuf::RpcController* controller,
 
     std::string command;
     if (!op.SerializeToString(&command)) {
+        response->set_code(kvrpc::GetReply::ERR_INTERNAL);
         if (controller != nullptr) {
             controller->SetFailed("serialize Get op failed");
         }
@@ -599,7 +647,7 @@ void KvServer::Get(google::protobuf::RpcController* controller,
     int index = 0;
     int term = 0;
     bool isLeader = false;
-    if (!raft_->start(command, &index, &term, &isLeader)) {
+    if (draining_ || !raft_->start(command, &index, &term, &isLeader)) {
         // 不是 Leader（或日志追加失败）：让客户端换节点重试
         response->set_code(kvrpc::GetReply::ERR_WRONG_LEADER);
         response->set_leader_hint(raft_->leaderId());
@@ -653,6 +701,7 @@ void KvServer::PutAppend(google::protobuf::RpcController* controller,
 
     std::string command;
     if (!op.SerializeToString(&command)) {
+        response->set_code(kvrpc::PutAppendReply::ERR_INTERNAL);
         if (controller != nullptr) {
             controller->SetFailed("serialize PutAppend op failed");
         }
@@ -663,7 +712,7 @@ void KvServer::PutAppend(google::protobuf::RpcController* controller,
     int index = 0;
     int term = 0;
     bool isLeader = false;
-    if (!raft_->start(command, &index, &term, &isLeader)) {
+    if (draining_ || !raft_->start(command, &index, &term, &isLeader)) {
         response->set_code(kvrpc::PutAppendReply::ERR_WRONG_LEADER);
         response->set_leader_hint(raft_->leaderId());
         finish(done);

@@ -67,7 +67,24 @@ message PutAppendReply {
 // ============================================================
 // KV 服务（客户端 ↔ 任一服务节点）
 // ============================================================
+// 只读诊断接口，返回本机进度。不能用于代替线性一致性读。
+message StatusArgs {}
+message StatusReply {
+  int32 id = 1;
+  int32 term = 2;
+  int32 leader = 3;
+  bool is_leader = 4;
+  int32 last_index = 5;
+  int32 commit = 6;
+  int32 applied = 7;
+  int32 snapshot = 8;
+  uint64 written_bytes = 9;
+  uint64 fsyncs = 10;
+  uint64 received_snapshot_bytes = 11;
+}
+
 service KvService {
+  rpc Status (StatusArgs) returns (StatusReply);
   rpc Get       (GetArgs)       returns (GetReply);
   rpc PutAppend (PutAppendArgs) returns (PutAppendReply);
 }

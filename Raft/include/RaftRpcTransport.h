@@ -3,7 +3,7 @@
 #include "Raft.h"
 #include "Transport.h"
 
-#include "RpcChannel.h"
+#include "RpcClients.h"
 #include "raft.pb.h"
 
 #include <condition_variable>
@@ -16,7 +16,6 @@
 #include <vector>
 
 
-class EventLoopThread;
 
 // Raft 节点 的 RPC 地址（不存在向自己发送）
 struct RaftPeerEndpoint {
@@ -66,15 +65,7 @@ private:
     void workerLoop(PeerWorker& worker);
 
     Raft* raft_ = nullptr; // 绑定的 raft 节点
-    int rpcTimeoutMs_; // 超时阈值
-
-    // 注意：成员定义顺序是析构顺序的逆序
-    // 析构顺序：workers_ -> stubs_ -> channels_ -> ioThread_
-    // channels_ 必须在 ioThread_ 之前销毁（RpcChannel 析构要访问 EventLoop）
-    std::unique_ptr<EventLoopThread> ioThread_; // 工作线程，每个节点一个工作线程
-    // key：对端节点 id（来自 RaftPeerEndpoint::id），value：一个 RpcChannel
-    std::map<int, std::unique_ptr<RpcChannel>> channels_;
-    // key：对端节点 id，value：由 raft.proto 生成的 RaftService::Stub ，客户端
+    RpcClients clients_;
     std::map<int, std::unique_ptr<raftrpc::RaftService::Stub>> stubs_;
 
     std::mutex mu_;

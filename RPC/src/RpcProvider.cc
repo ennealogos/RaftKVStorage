@@ -49,9 +49,9 @@ private:
 RpcProvider::RpcProvider(EventLoop* loop,
                         const InetAddress& listenAddr,
                         const std::string& name,
-                        size_t workerThreads)
+                        size_t workerThreads, int ioThreads)
 : server_(loop, listenAddr, name), pool_(workerThreads) {
-    server_.setThreadNum(2);  // IO 线程数：拆帧/解析请求头可以并行
+    server_.setThreadNum(ioThreads);  // 0 表示连接与监听由同一个事件循环管理
 
     server_.setConnectionCallback(
         [this](const TcpConnectionPtr& conn) { this->onConnection(conn); }

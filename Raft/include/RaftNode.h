@@ -19,7 +19,7 @@ public:
              const std::string& stateFile,
              Raft::ApplyCallback onApply)
         : loop_(loop), disk_(stateFile), transport_(peers),
-          provider_(&loop, InetAddress(self.port, self.ip), "raft-" + std::to_string(self.id), 2) {
+          provider_(&loop, InetAddress(self.port, self.ip), "raft-" + std::to_string(self.id), 2, 0) {
 
         std::vector<int> ids;
         for (const auto& peer : peers) {

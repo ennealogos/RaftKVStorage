@@ -1,5 +1,6 @@
 #include "FilePersister.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,13 @@
 
 // 匿名命名空间的工具类与函数
 namespace {
+std::atomic<std::uint64_t> totalBytes{0}, totalSyncs{0};
+
+int countedFsync(int fd) {
+    totalSyncs.fetch_add(1, std::memory_order_relaxed);
+    return ::fsync(fd);
+}
+
 constexpr char kMagic[] = "RFTSTATE"; // 魔数
 constexpr std::size_t kMagicLen = sizeof(kMagic) - 1;
 constexpr std::uint32_t kVersion = 1;
@@ -98,7 +106,7 @@ bool writeAtomic(const std::string& path, const std::string& data) {
     bool ok = writeAll(fd, data);
 
     // 如果写入成功，将其刷新到磁盘
-    if (ok && ::fsync(fd) != 0) {
+    if (ok && countedFsync(fd) != 0) {
         ok = false;
     }
     // 关闭文件
@@ -205,6 +213,7 @@ bool writeAll (int fd, const std::string& data) {
         if (written == 0) {
             return false;
         }
+        totalBytes.fetch_add(written, std::memory_order_relaxed);
         offset += static_cast<std::size_t> (written);
     }
     return true;
@@ -261,7 +270,7 @@ bool syncDirectory(const std::string& directory) {
     对目录调用 fsync，会把目录的元数据变更刷到磁盘
     例如：文件创建、删除、rename() 造成的目录项变化
     */
-    const bool ok = ::fsync(fd) == 0;
+    const bool ok = countedFsync(fd) == 0;
     ::close(fd);
     return ok;
 }
@@ -271,6 +280,9 @@ std::string FilePersister::snapshotPath(const SnapshotMeta& meta) const {
     return path_ + ".snapshot." + std::to_string(meta.lastIncludedIndex) + "." +
             std::to_string(meta.lastIncludedTerm);
 }
+
+std::uint64_t FilePersister::writtenBytes() { return totalBytes.load(); }
+std::uint64_t FilePersister::fsyncCalls() { return totalSyncs.load(); }
 
 FilePersister::FilePersister(std::string path) 
     : path_(std::move(path)) {}
@@ -353,7 +365,7 @@ bool FilePersister::save (const RaftState& state) {
 
     // 尝试一次性写入
     bool ok = writeAll(fd, fileData);
-    if (ok && ::fsync(fd) != 0) {
+    if (ok && countedFsync(fd) != 0) {
         ok = false;
     }
     if (::close(fd) != 0) {

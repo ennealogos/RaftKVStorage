@@ -393,6 +393,40 @@ void testStaleSnapshotDoesNotOverwriteCommittedState() {
     CHECK(!hasSnapshotMessage(applied, "stale-snap"));
 }
 
+void testSnapshotWithUnconfirmedSuffix() {
+    for (bool matches : {true, false}) {
+        MemoryPersister disk;
+        RaftState state;
+        state.currentTerm = 2;
+        state.logs = {{1, 1, "a"}, {1, 2, "b"}, {2, 3, "c"}};
+        CHECK(disk.save(state));
+        Raft follower(0, {1, 2}, nullptr, &disk);
+        std::vector<ApplyMsg> applied;
+        follower.setApplyCallback([&](const ApplyMsg& msg) { applied.push_back(msg); });
+        InstallSnapshotArgs snap;
+        snap.term = 3;
+        snap.leaderId = 1;
+        snap.lastIncludeIndex = 2;
+        snap.lastIncludeTerm = matches ? 1 : 2;
+        snap.data = "ab";
+        CHECK(follower.handleInstallSnapshot(1, snap).success);
+        CHECK(disk.state().logs.size() == (matches ? 1u : 0u));
+
+        AppendEntriesArgs heartbeat;
+        heartbeat.term = 3;
+        heartbeat.leaderId = 1;
+        heartbeat.prevLogIndex = 2;
+        heartbeat.prevLogTerm = snap.lastIncludeTerm;
+        heartbeat.leaderCommit = 3;
+        CHECK(follower.handleAppendEntries(1, heartbeat).success);
+        CHECK(applied.size() == 1 && applied.front().snapshotValid);
+
+        heartbeat.entries.push_back({2, 3, "c"});
+        CHECK(follower.handleAppendEntries(1, heartbeat).success);
+        CHECK(applied.size() == 2 && applied.back().command == "c");
+    }
+}
+
 void testSnapshotBoundaryAppendEntries() {
     MemoryPersister persister;
     CaptureTransport transport;
@@ -611,6 +645,7 @@ int main() {
     testInterruptedSnapshotRestart();
     testInstallSnapshotBasic();
     testStaleSnapshotDoesNotOverwriteCommittedState();
+    testSnapshotWithUnconfirmedSuffix();
     testSnapshotBoundaryAppendEntries();
     testLocalSnapshotAndRestart();
     testLeaderShipsSnapshotToLaggingFollower();

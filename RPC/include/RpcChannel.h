@@ -5,6 +5,7 @@
 #include <google/protobuf/service.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -46,7 +47,7 @@ private:
     // 从 buffer 中提取所有完整响应帧，逐个匹配 request_id 并唤醒对应调用
     void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp receiveTime);
 
-    bool ensureConnected(int timeMS, std::string* error);
+    bool ensureConnected(std::chrono::steady_clock::time_point deadline, std::string* error);
     // 清空映射表，将等待调用映射表中的所有 pending 状态设置为 finished = true, 设置错误码为 -1，错误信息为传入的 reason
     void failAllPending(const std::string& reason);
 

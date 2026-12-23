@@ -30,3 +30,27 @@ reference/
 *.log
 core
 core.*
+
+# Local demo, histories and benchmark output
+/.raftkv/
+/artifacts/
+__pycache__/
+
+
+resume_backend/
+resume_backend.7z
+resume_backend.zip
+
+/config/*
+!/config/local.conf
+docs/
+interview_notes/
+Testing/
+/tools/*
+!/tools/benchmark.py
+!/tools/cluster.py
+!/tools/fault_test.py
+!/tools/history.py
+
+项目现状与优化建议.md
+分布式存储学习计划.md

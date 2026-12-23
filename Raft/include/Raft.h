@@ -81,6 +81,12 @@ public:
     void onInstallSnapshotReply(int from, const InstallSnapshotReply& reply);
 
     // 获取节点状态
+    struct Progress {
+        int term, leader, lastIndex, commitIndex, snapshotIndex;
+        bool isLeader;
+        std::uint64_t receivedSnapshotBytes;
+    };
+    Progress progress() const;
     Role role() const;
     // 节点记录的任期号
     int currentTerm() const;
@@ -169,6 +175,7 @@ private:
     ApplyCallback applyCallback_;
 
     // 2C 快照边界；2B 中为 0。
+    std::uint64_t receivedSnapshotBytes_ = 0;
     int snapshotIndex_ = 0;
     int snapshotTerm_ = 0;
      // 当前快照字节，用于发给落后节点

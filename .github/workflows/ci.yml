@@ -43,7 +43,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake protobuf-compiler libprotobuf-dev jq
+          sudo apt-get install -y build-essential cmake protobuf-compiler libprotobuf-dev jq python3
 
       - name: Configure full build
         if: steps.netlib.outputs.enabled == 'true'
@@ -60,7 +60,8 @@ jobs:
           ctest --test-dir build --show-only=json-v1 > build/tests.json
           jq -e 'any(.tests[]; .name == "kvServerTest")' build/tests.json
           if [[ "${{ steps.netlib.outputs.enabled }}" == true ]]; then
-            jq -e 'any(.tests[]; .name == "raftRpcIntegrationTest")' build/tests.json
+            jq -e 'any(.tests[]; .name == "raftRpcIntegrationTest") and
+                   any(.tests[]; .name == "kvClusterTest")' build/tests.json
           fi
 
       - name: Run all configured tests

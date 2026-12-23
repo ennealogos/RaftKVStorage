@@ -1,4 +1,6 @@
 #include "RpcChannel.h"
+#include "RpcController.h"
+#include <algorithm>
 
 #include "Buffer.h"
 #include "EventLoop.h"
@@ -53,15 +55,23 @@ void RpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
         return;
     }
 
+    // 建连与等待响应共用同一时间预算，重试也不能突破调用方的总期限。
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs_);
+    if (auto* ctrl = dynamic_cast<RpcController*>(controller)) {
+        deadline = std::min(deadline, ctrl->deadline());
+    }
     // 1. 等待连接
     std::string connErr;
-    if (!ensureConnected(timeoutMs_, &connErr)) {
+    if (!ensureConnected(deadline, &connErr)) {
         // 连接断开或重连失败
         fail(connErr);
         return;
     }
 
     // 2. 分配 request_id 并记录到 pending_ 中
+    // requestId 标识的是一次 RPC 调用，属于 RPC 通信层
+    // 	Clerk 中的 sequence_ 用于标识的是一次业务操作，属于 KV 业务层
     uint64_t requestId = nextRequestId_.fetch_add(1);
     while (requestId == 0) {  // 0 保留给错误/无效请求
         requestId = nextRequestId_.fetch_add(1);
@@ -103,7 +113,7 @@ void RpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
 
     // 4. 等待该请求的响应
     std::unique_lock<std::mutex> lock(call->mtx); // 加锁（对应的等待调用的锁）
-    if (!call->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs_),
+    if (!call->cv.wait_until(lock, deadline,
                             [&call]() { return call->finished; })) {
         // 如果等待超时，call->finished 仍然没有变为 true，就说明响应丢失或者迟到
         lock.unlock();
@@ -134,7 +144,7 @@ void RpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
 }
 
 // 检查连接是否成功，尝试重连，出错返回错误信息
-bool RpcChannel::ensureConnected(int timeoutMs, std::string* error) {
+bool RpcChannel::ensureConnected(std::chrono::steady_clock::time_point deadline, std::string* error) {
     std::unique_lock<std::mutex> lock(stateMtx_);
 
     if (connected_) return true;
@@ -144,7 +154,7 @@ bool RpcChannel::ensureConnected(int timeoutMs, std::string* error) {
 
     // 在指定时间内，等待 connected 为 true（说明连接重连成功了），或者出现了 connect error.
     // 否则说明连接超时
-    if (!stateCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+    if (!stateCv_.wait_until(lock, deadline,
                             [this]() { return connected_ || !connectError_.empty(); })) {
         if (error) *error = "connect timeout!";
         return false;

@@ -2,12 +2,16 @@
 
 #include "Persister.h"
 
+#include <cstdint>
 #include <string>
 
 class FilePersister final : public Persister {
 public:
     explicit FilePersister(std::string path);
 
+    // 进程内所有 FilePersister 的成功 write 字节数和 fsync 调用次数（含目录）。
+    static std::uint64_t writtenBytes();
+    static std::uint64_t fsyncCalls();
     bool exists() const override;
     // 从 path_ 指定的文件读取信息到传入的 state 中
     bool load(RaftState* state) override;

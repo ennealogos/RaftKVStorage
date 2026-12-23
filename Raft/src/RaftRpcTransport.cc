@@ -29,24 +29,11 @@ public:
 };
 
 RaftRpcTransport::RaftRpcTransport(std::vector<RaftPeerEndpoint> peers, int rpcTimeoutMs)
-: rpcTimeoutMs_(rpcTimeoutMs) {
-    // 在 IO 线程之内创建 channel
-    // TcpClient / Connector 的构造会触碰 EventLoop 的 Channel 注册，
-    // 必须在 loop 线程执行才安全。
-    // EventLoopThread::threadFunc 会先执行这个回调，再唤醒 startLoop，
-    // 所以 startLoop() 返回时 channels_ 必然已就绪。
-    ioThread_ = std::make_unique<EventLoopThread> ([this, peers] (EventLoop* loop) {
-        for (const RaftPeerEndpoint& peer : peers) {
-            auto channel = std::make_unique<RpcChannel>(loop, peer.ip, peer.port, rpcTimeoutMs_);
-            stubs_[peer.id] = std::make_unique<raftrpc::RaftService::Stub>(channel.get()); // 传入原始指针
-            channels_[peer.id] = std::move(channel);
-        }
-    }, "raft-rpc-io");
-
-    // 主线程调用，启动子线程并阻塞等待子线程loop创建完成
-    ioThread_->startLoop();
-
-    for (const RaftPeerEndpoint& peer : peers) {
+: clients_(peers, rpcTimeoutMs) {
+    for (const auto& peer : peers) {
+        stubs_[peer.id] = std::make_unique<raftrpc::RaftService::Stub>(clients_.at(peer.id));
+    }
+    for (const auto& peer : peers) {
         auto worker = std::make_unique<PeerWorker>(peer.id);
 
         PeerWorker* raw = worker.get();
@@ -70,9 +57,6 @@ RaftRpcTransport::~RaftRpcTransport() {
         }
     }
     workers_.clear();
-    // 之后由成员逆序析构完成：
-    // stubs_ -> channels_ -> ioThread_
-    // channels_ 析构时会调用 client_->stop()，此时 ioThread_ 还活着。
 }
 
 // ============================================================

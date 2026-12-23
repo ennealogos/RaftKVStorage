@@ -2,12 +2,18 @@
 
 #include <google/protobuf/service.h>
 #include <string>
+#include <chrono>
 
 // 存储客户端错误
 class RpcController : public google::protobuf::RpcController {
 public:
+    using Clock = std::chrono::steady_clock;
+    void setDeadline(Clock::time_point deadline) { deadline_ = deadline; }
+    Clock::time_point deadline() const { return deadline_; }
+
     // 重置 controller 状态
     void Reset() override {
+        deadline_ = Clock::time_point::max();
         failed_ = false;
         errTxt_.clear();
     }
@@ -29,6 +35,7 @@ public:
 
 
 private:
+    Clock::time_point deadline_ = Clock::time_point::max();
     bool failed_ = false;
     std::string errTxt_; // 失败信息
 };

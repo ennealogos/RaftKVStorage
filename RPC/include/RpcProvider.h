@@ -13,7 +13,7 @@
 
 // RPC 服务端
 // 维护 service_name -> ServiceInfo 的映射
-// 其中 ServiceInfo 维护了 具体的 service以及method_name -> MethodDescripter 的映射
+// 其中 ServiceInfo 维护了 具体的 service 以及 method_name -> MethodDescripter 的映射
 
 // 用 TcpServer 接收连接
 // 从字节流中按帧解析请求 -> 查表 -> protobuf 反射调用 -> 回包
@@ -24,7 +24,7 @@ public:
     RpcProvider(EventLoop* loop,
         const InetAddress& listenAddr,
         const std::string& name,
-        size_t workerThreads = 4);
+        size_t workerThreads = 4, int ioThreads = 2);
 
     // 析构前应停止 server 所在的 EventLoop（例如调用 EventLoopThread::quit），
     // 避免 TcpServer / Acceptor 的资源析构与 IO 线程并发。

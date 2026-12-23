@@ -12,6 +12,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <map>
+#include <compare>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -30,8 +32,13 @@ public:
 
     // 注册 applyCallback 并启动  apply 线程
     void start();
+    // 关闭客户端入口，唤醒尚未完成的请求，保留 apply 线程直到 RPC 退出。
+    void beginShutdown();
     // 停止 apply 线程并解除 Raft 回调
     void stop();
+
+    void Status(google::protobuf::RpcController*, const kvrpc::StatusArgs*,
+                kvrpc::StatusReply*, google::protobuf::Closure*) override;
 
     // 读请求。初版 GET 也走 Raft 日志，保证线性一致。
     void Get(google::protobuf::RpcController* controller,
@@ -77,33 +84,15 @@ private:
 
         // 用于校验实际提交的是否是 waiter 等待的提案
         bool matched = false;
-        int term = 0;
         std::string clientId;
         std::int64_t requestId = 0;
-    };
-
-    struct ApplyItem {
-        ApplyMsg msg;
     };
 
     struct ProposalKey {
         int index = 0;
         int term = 0;
 
-        bool operator==(const ProposalKey& other) const noexcept {
-            return index == other.index && term == other.term;
-        }
-    };
-
-    // 为每次提案生成唯一 hash key，用于计算 ProposalKey 在 map 中的桶号
-    struct ProposalKeyHash {
-        std::size_t operator() (const ProposalKey& key) const noexcept {
-            const std::uint64_t hi =
-                static_cast<std::uint32_t>(key.index);
-            const std::uint64_t lo =
-                static_cast<std::uint32_t>(key.term);
-            return std::hash<std::uint64_t>{}((hi << 32) | lo);
-        }
+        auto operator<=>(const ProposalKey&) const = default;
     };
 
     // apply 线程主循环：从 queue_ 取 ApplyMsg 并处理
@@ -153,6 +142,7 @@ private:
 
     std::thread applyThread_;
     std::atomic<bool> running_ {false};
+    std::atomic<bool> draining_ {false};
 
     // ---- apply 队列（Raft 回调 → apply 线程） ----
     std::mutex queueMtx_;
@@ -168,8 +158,8 @@ private:
 
     // ---- 请求等待表（RPC 线程 ↔ apply 线程） ----
     std::mutex waitMtx_;
-    std::unordered_map<ProposalKey, std::shared_ptr<Waiter>, ProposalKeyHash>
-        waiters_;
-    std::unordered_map<ProposalKey, CachedResult, ProposalKeyHash>
-        appliedResults_;
+    std::map<ProposalKey, std::shared_ptr<Waiter>> waiters_;
+    // 按索引淘汰最老的结果。已发布的索引不会再次收到 apply 通知。
+    std::map<ProposalKey, CachedResult> appliedResults_;
+    int publishedIndex_ = 0;
 };
